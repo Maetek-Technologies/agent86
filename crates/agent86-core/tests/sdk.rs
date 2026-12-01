@@ -2164,3 +2164,80 @@ async fn the_default_prompt_names_the_platform_only_when_commands_can_run() {
     assert!(custom.starts_with("You are a build bot."));
     assert!(!custom.contains("Platform:"), "{custom}");
 }
+
+#[tokio::test]
+async fn a_turn_stopped_by_its_limit_continues_with_its_budget_carried_over() {
+    // Beyond Python (checkpointing tier 2): the turn spends both its steps, the
+    // conversation is saved and handed to an agent built again with room for
+    // one more, and `continue_turn` goes on from the second step with no new
+    // message. Under the old budget it would trip again at once.
+    let workspace = Workspace::new("continue");
+    let provider = Scripted::new(vec![
+        calls(&[("c1", "get_weather", json!({"city": "A"}))]),
+        calls(&[("c2", "get_weather", json!({"city": "B"}))]),
+        text("Sunny in both."),
+    ]);
+    let build = |max_steps: u32| {
+        Agent::builder()
+            .provider(provider.clone())
+            .workspace(&workspace.0)
+            .tool(weather())
+            .max_steps(max_steps)
+            .build()
+            .unwrap()
+    };
+    let mut agent = build(2);
+    assert!(!agent.can_continue(), "nothing has run yet");
+    let tripped = agent.run("Weather in A and B?").await.unwrap_err();
+    assert!(
+        tripped.to_string().contains("step budget reached"),
+        "{tripped}"
+    );
+    assert!(agent.can_continue());
+
+    // Under the same budget the carried-over steps trip it before any model call.
+    let again = agent.continue_turn().await.unwrap_err();
+    assert!(again.to_string().contains("step budget reached"), "{again}");
+    assert_eq!(provider.requests().len(), 2);
+
+    let saved = agent.conversation().to_json();
+    let mut resumed = build(3).with_conversation(Conversation::from_json(&saved).unwrap());
+    assert!(resumed.can_continue());
+    let mut notices = Vec::new();
+    let result = resumed
+        .continue_turn_with_events(|event| {
+            if let TurnEvent::Notice(text) = event {
+                notices.push(text.to_owned());
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.answer, "Sunny in both.");
+    assert_eq!(result.turn.unwrap().steps, 1, "this run's step only");
+    assert!(
+        notices[0].starts_with("[continuing the turn after step 2]"),
+        "{notices:?}"
+    );
+
+    // The model got the history as it stood, with no new user message, and was
+    // told time had passed.
+    let request = provider.requests()[2].clone();
+    let users = request
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .count();
+    assert_eq!(users, 1);
+    assert_eq!(request.messages.last().unwrap().role, Role::Tool);
+    assert!(request.messages[0].content.contains("Time has passed"));
+
+    // A finished turn has nothing left to continue, and the model is not called.
+    assert!(!resumed.can_continue());
+    match resumed.continue_turn().await.unwrap_err() {
+        RunError::NotContinuable(why) => {
+            assert!(why.contains("no unfinished turn"), "{why}")
+        }
+        other => panic!("expected NotContinuable, got {other:?}"),
+    }
+    assert_eq!(provider.requests().len(), 3);
+}
