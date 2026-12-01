@@ -1,6 +1,6 @@
 # Checkpointing and resume: recovering a turn without starting over
 
-**Status:** tier 1 implemented (1.0.21); tier 2's `run --continue` and the terminal's `/continue` built (2026-12-01, for 1.2.4); tiers 3 and 4 are design
+**Status:** tier 1 implemented (1.0.21); tier 2's `run --continue` and `/continue` (terminal and ACP) built (2026-12-01, for 1.2.4); tiers 3 and 4 are design
 **Last updated:** 2026-12-01
 
 This document records a recommendation for making agent86 recover from a
@@ -183,12 +183,16 @@ The open questions below are settled this way:
 The name is `--continue`, not `--resume`: `--resume` already reopens a session.
 `/continue` does the same in the terminal interface and the plain loop. It
 takes no message; in the plain loop, which cannot offer to raise a spent step
-budget, it refuses one and names `/limits steps <n>`. Still to come:
-`/continue` over ACP, and a way to continue through `sdk`. Tests: `tests/cli_run.rs` (a failed turn
+budget, it refuses one and names `/limits steps <n>`. Over ACP,
+`/continue` is advertised with the editor's commands and runs as a turn through
+`prompt`, like `/skill`, so its approvals reach the editor; with
+`session/resume`, a turn cut off by a closed tab or a dead process can be
+continued. Still to come: a way to continue through `sdk`. Tests: `tests/cli_run.rs` (a failed turn
 continued, the budget carried over and refused, a killed run continued, the
 refusals, a specialist's scope) and `tests/agent_loop.rs` (calls a mid-batch
 trip left unrecorded, the error streak and approvals), and `tests/repl.rs`
-(`/continue` after a failure, its refusals, a spent budget).
+(`/continue` after a failure, its refusals, a spent budget), and `tests/acp.rs`
+(`/continue` offered, refused, and run through the prompt path).
 
 **What.** Continue an unfinished turn without a new user goal, for example `run
 --session <id> --resume` and a `/resume` command in the REPL. "Unfinished" means
