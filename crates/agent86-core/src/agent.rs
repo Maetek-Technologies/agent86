@@ -2411,7 +2411,7 @@ fn append_note(result: &mut ToolResult, note: &str) {
 /// Answer, with [`UNRECORDED_RESULT`], every tool call from `from` on that has no
 /// result in the history, right after its batch's results, and return how many
 /// (beyond Python). A breaker that tripped mid-batch returned before the rest of
-/// the batch was recorded (Python's loop and agent86's before 1.2.4 both did), and
+/// the batch was recorded (Python's loop and agent86's before 1.3.0 both did), and
 /// a provider rejects a history with a call unanswered.
 fn answer_unrecorded(messages: &mut Vec<Message>, from: usize) -> usize {
     let mut answered = 0;
