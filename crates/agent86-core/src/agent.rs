@@ -41,7 +41,7 @@ use crate::provider::reasoning::REASONING_LOOP;
 use crate::provider::{Provider, ProviderError};
 use crate::pyjson::{python_float_repr, python_json_dumps};
 use crate::router::Router;
-use crate::session::AgentState;
+use crate::session::{AgentState, OpenTurn};
 use crate::tools::{ToolContext, ToolRegistry};
 use crate::turn::TurnSummary;
 use crate::types::{
@@ -138,6 +138,59 @@ pub const REASONING_LOOP_NOTICE: &str =
 
 /// What a cancelled turn says, as Python's `_cancelled`.
 pub const CANCELLED_NOTICE: &str = "\n[cancelled]\n";
+
+/// What a continued turn tells the model, in its system message for the rest of
+/// the turn (beyond Python; checkpointing tier 2), so it checks before trusting
+/// what it saw before the stop. Not a message in the history, which keeps showing
+/// what really happened.
+pub const CONTINUED_NOTE: &str = "This turn stopped before it finished and is now continuing \
+     at the user's request. Time has passed: files and anything else your earlier tool calls \
+     looked at may have changed, and calls made just before the stop may have run without \
+     their results being recorded. Check the current state before relying on earlier results.";
+
+/// The error a call gets on a continued turn when the turn stopped before its
+/// result was recorded (a circuit breaker that tripped mid-batch). It may have run.
+pub const UNRECORDED_RESULT: &str =
+    "No result was recorded: the turn stopped before it was. The call may have run.";
+
+/// The notice a continued turn starts with.
+pub fn continued_notice(steps: u32) -> String {
+    format!("[continuing the turn after step {steps}]\n")
+}
+
+/// Why a session's last turn cannot be continued (beyond Python; checkpointing
+/// tier 2), worded for the user.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+#[error("{0}")]
+pub struct NotContinuable(pub String);
+
+/// An unfinished turn that [`Harness::continuable`] found can be continued, for
+/// [`Harness::continue_turn`] (beyond Python; `docs/checkpointing.md`, tier 2).
+#[derive(Debug, Clone)]
+pub struct Continuation {
+    open: OpenTurn,
+    goal_text: String,
+    skill: Option<Arc<crate::skills::Skill>>,
+}
+
+impl Continuation {
+    /// The steps the turn has taken so far, which count against its budget.
+    pub fn steps(&self) -> u32 {
+        self.open.steps
+    }
+
+    /// What the turn has spent so far, which counts against the cost cap.
+    pub fn cost_usd(&self) -> f64 {
+        self.open.cost_usd
+    }
+}
+
+/// How a turn starts: with the user's message, or by continuing one left open.
+#[derive(Clone, Copy)]
+enum Start<'a> {
+    New(&'a str),
+    Continue(&'a Continuation),
+}
 
 /// Asks the in-flight turn to stop at its next safe point, as Python's `Harness.cancel`.
 ///
@@ -310,6 +363,15 @@ impl CircuitBreaker {
         self.steps
     }
 
+    /// Start from an unfinished turn's counts (beyond Python), so stopping and
+    /// continuing never resets the step budget, the cost cap, or the error streak.
+    /// The wall clock starts again: the time the turn sat stopped was not work.
+    fn carry_over(&mut self, open: &OpenTurn) {
+        self.steps = open.steps;
+        self.cost_usd = open.cost_usd;
+        self.consecutive_errors = open.consecutive_errors;
+    }
+
     /// The step budget.
     pub fn max_steps(&self) -> u32 {
         self.limits.max_steps
@@ -442,7 +504,7 @@ impl Harness {
     pub(crate) fn system_message(&self, extra: Option<&str>) -> Message {
         let offered = self.delegation_offered(&self.context, 0);
         // Beyond Python: under `run --agent`, the specialty's filtered prompt.
-        if let Some((persona, preloaded, _)) = self.subagents.main() {
+        if let Some((persona, preloaded, _, _)) = self.subagents.main() {
             return self.filtered_system(&persona, &self.context, &preloaded, offered, extra);
         }
         self.system_for(&self.context, offered, extra)
@@ -767,6 +829,14 @@ impl Harness {
         if let Some(start) = window.continuation.as_mut() {
             *start -= removed;
         }
+        // Beyond Python: the open turn's record moves with the history too.
+        if let Some(open) = state.open_turn.as_mut() {
+            open.goal = window.goal;
+            if matches!(cut, Cut::WithinTurn { .. }) {
+                open.goal_text = Some(window.goal_text.to_owned());
+            }
+        }
+        self.mark_open(state, breaker);
         summary.compactions += 1;
         let mut fields = vec![
             ("status", json!("ok")),
@@ -835,7 +905,7 @@ impl Harness {
         display_text: &str,
         on_event: impl FnMut(TurnEvent<'_>),
     ) -> Result<String, HarnessError> {
-        self.run_turn_with(state, user_text, display_text, None, on_event)
+        self.run_turn_with(state, Start::New(user_text), display_text, None, on_event)
             .await
     }
 
@@ -854,14 +924,114 @@ impl Harness {
         on_event: impl FnMut(TurnEvent<'_>),
     ) -> Result<String, HarnessError> {
         let user_text = crate::skills::skill_request(skill, task);
-        self.run_turn_with(state, &user_text, display_text, Some(skill), on_event)
-            .await
+        self.run_turn_with(
+            state,
+            Start::New(&user_text),
+            display_text,
+            Some(skill),
+            on_event,
+        )
+        .await
+    }
+
+    /// Whether the session's last turn can be continued (beyond Python;
+    /// checkpointing tier 2, `docs/checkpointing.md`): it stopped unfinished (a
+    /// failure, a cancel, a tripped breaker, or a process that died), nothing has
+    /// been added to the history since, and the skill or specialist it ran under is
+    /// still there, so continuing never widens what it may do.
+    pub fn continuable(&self, state: &AgentState) -> Result<Continuation, NotContinuable> {
+        let refuse = |why: &str| Err(NotContinuable(why.to_owned()));
+        let Some(open) = state
+            .open_turn
+            .clone()
+            .filter(|_| state.phase != AgentPhase::Done)
+        else {
+            return refuse(
+                "there is no unfinished turn to continue: the session's last turn finished",
+            );
+        };
+        let goal = state
+            .messages
+            .get(open.goal)
+            .filter(|goal| goal.role == Role::User);
+        let Some(goal) = goal.filter(|_| open.messages == state.messages.len()) else {
+            return refuse(
+                "the session's history has changed since its last turn stopped, so that turn \
+                 can't be continued",
+            );
+        };
+        let goal_text = open
+            .goal_text
+            .clone()
+            .unwrap_or_else(|| goal.content.clone());
+        let skill = match &open.skill {
+            None => None,
+            Some(name) => match self.context.skills.get(name) {
+                Some(skill) => Some(Arc::clone(skill)),
+                None => {
+                    return Err(NotContinuable(format!(
+                        "the turn was running the skill '{name}', which is no longer available"
+                    )))
+                }
+            },
+        };
+        let running = self.subagents.main_name();
+        if running != open.agent {
+            return Err(NotContinuable(match &open.agent {
+                Some(name) => format!(
+                    "the turn ran as the specialist sub-agent '{name}'; continue it as that \
+                     specialist (run --agent {name})"
+                ),
+                None => "the turn did not run as a specialist sub-agent; continue it without one"
+                    .to_owned(),
+            }));
+        }
+        Ok(Continuation {
+            open,
+            goal_text,
+            skill,
+        })
+    }
+
+    /// Continue the unfinished turn `continuation` describes, from its last saved
+    /// step, with no new message (beyond Python; checkpointing tier 2). Its budget
+    /// carries over, every call still goes through the approval gate, and the model
+    /// is told that time has passed ([`CONTINUED_NOTE`]). A call whose result was
+    /// never recorded is answered with [`UNRECORDED_RESULT`] first.
+    pub async fn continue_turn(
+        &self,
+        state: &mut AgentState,
+        continuation: &Continuation,
+        on_event: impl FnMut(TurnEvent<'_>),
+    ) -> Result<String, HarnessError> {
+        let goal = continuation.goal_text.clone();
+        self.run_turn_with(
+            state,
+            Start::Continue(continuation),
+            &goal,
+            continuation.skill.as_ref(),
+            on_event,
+        )
+        .await
+    }
+
+    /// Bring the open turn's record up to date (beyond Python): the breaker's
+    /// counts, the history's length, and the active skill.
+    fn mark_open(&self, state: &mut AgentState, breaker: &CircuitBreaker) {
+        let messages = state.messages.len();
+        if let Some(open) = state.open_turn.as_mut() {
+            open.messages = messages;
+            open.steps = breaker.steps;
+            open.cost_usd = breaker.cost_usd;
+            open.consecutive_errors = breaker.consecutive_errors;
+            open.skill = self.context.active_skill().map(|skill| skill.name.clone());
+        }
     }
 
     async fn run_turn_with(
         &self,
         state: &mut AgentState,
-        user_text: &str,
+        start: Start<'_>,
         display_text: &str,
         skill: Option<&Arc<crate::skills::Skill>>,
         on_event: impl FnMut(TurnEvent<'_>),
@@ -892,10 +1062,46 @@ impl Harness {
         // A secret the user pasted anyway (or an `@file` that holds one) goes no
         // further than this: not to the model, the history, nor the trace.
         let secrets = &self.context.secrets;
-        let (user_text, display_text) = (secrets.redact(user_text), secrets.redact(display_text));
-        let result = self
-            .turn(state, &user_text, &display_text, &mut summary, on_event)
-            .await;
+        let display_text = secrets.redact(display_text);
+        let mut limits = self.limits.clone();
+        limits.max_steps = self.max_steps();
+        let mut breaker = CircuitBreaker::new(&limits);
+        let result = match start {
+            Start::New(user_text) => {
+                // A new turn leaves any earlier one beyond continuing.
+                state.open_turn = None;
+                let user_text = secrets.redact(user_text);
+                self.turn(
+                    state,
+                    Start::New(&user_text),
+                    &display_text,
+                    &mut summary,
+                    &mut breaker,
+                    on_event,
+                )
+                .await
+            }
+            Start::Continue(continuation) => {
+                breaker.carry_over(&continuation.open);
+                state.open_turn = Some(continuation.open.clone());
+                self.turn(
+                    state,
+                    start,
+                    &display_text,
+                    &mut summary,
+                    &mut breaker,
+                    on_event,
+                )
+                .await
+            }
+        };
+        // Beyond Python: a finished turn leaves nothing to continue; any other end
+        // keeps where it stood, before the skill is lifted.
+        if state.phase == AgentPhase::Done {
+            state.open_turn = None;
+        } else {
+            self.mark_open(state, &breaker);
+        }
         self.context.clear_skill();
         summary.duration_s = (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0;
         state.last_turn = Some(summary);
@@ -929,11 +1135,16 @@ impl Harness {
     async fn turn(
         &self,
         state: &mut AgentState,
-        goal: &str,
+        start: Start<'_>,
         display_text: &str,
         summary: &mut TurnSummary,
+        breaker: &mut CircuitBreaker,
         mut on_event: impl FnMut(TurnEvent<'_>),
     ) -> Result<String, HarnessError> {
+        let (goal, continuing) = match start {
+            Start::New(goal) => (goal, None),
+            Start::Continue(continuation) => (continuation.goal_text.as_str(), Some(continuation)),
+        };
         let mut output = String::new();
         let mut emit = |event: TurnEvent<'_>| {
             output.push_str(event.text());
@@ -941,12 +1152,25 @@ impl Harness {
         };
 
         let sid = state.session_id.clone();
-        self.recorder
-            .event(&sid, "turn_start", vec![("task", json!(display_text))]);
+        let mut fields = vec![("task", json!(display_text))];
+        if let Some(continuation) = continuing {
+            // agent86's own fields (Python never continues a turn).
+            fields.push(("continued", json!(true)));
+            fields.push(("from_step", json!(continuation.open.steps)));
+        }
+        self.recorder.event(&sid, "turn_start", fields);
         self.verify.set_last(None);
+        if let Some(continuation) = continuing {
+            emit(TurnEvent::Notice(&continued_notice(
+                continuation.open.steps,
+            )));
+        }
 
-        // Ingress guardrail on the user's input.
-        let report = self.guardrails.inspect_ingress(goal);
+        // Ingress guardrail on the user's input, which a continued turn already passed.
+        let report = match continuing {
+            None => self.guardrails.inspect_ingress(goal),
+            Some(_) => Default::default(),
+        };
         if report.flagged() {
             self.recorder.event(
                 &sid,
@@ -990,26 +1214,44 @@ impl Harness {
             .and_then(|memory| memory.recall_note(goal));
         // Beyond Python: the time the turn started, then what was recalled.
         let time = time_note(&jiff::ZonedDateTime::now());
-        let recall_note = Some(match recall_note {
+        let mut recall_note = match recall_note {
             Some(recalled) => format!("{time}\n\n{recalled}"),
             None => time,
-        });
+        };
+        if continuing.is_some() {
+            recall_note = format!("{recall_note}\n\n{CONTINUED_NOTE}");
+        }
+        let recall_note = Some(recall_note);
         // Where this turn begins. Its message is never summarized away nor left out
         // of a request (beyond Python, whose fitting drops it first in a long turn);
         // compaction may reach past it, keeping it verbatim.
         let mut window = TurnWindow {
             goal_text: goal,
-            goal: state.messages.len(),
+            goal: continuing.map_or(state.messages.len(), |continuation| continuation.open.goal),
             continuation: None,
             retry_at: None,
             trim_announced: false,
             trimmed: 0,
             aged: 0,
         };
-        state.messages.push(message(Role::User, goal));
-        let mut limits = self.limits.clone();
-        limits.max_steps = self.max_steps();
-        let mut breaker = CircuitBreaker::new(&limits);
+        // Steps this run took, for the summary: a continued turn's earlier steps
+        // count against its budget, not again in what this run reports.
+        let base_steps = breaker.steps();
+        if continuing.is_none() {
+            state.messages.push(message(Role::User, goal));
+            state.open_turn = Some(OpenTurn {
+                goal: window.goal,
+                messages: state.messages.len(),
+                skill: self.context.active_skill().map(|skill| skill.name.clone()),
+                agent: self.subagents.main_name(),
+                ..OpenTurn::default()
+            });
+        } else {
+            let answered = answer_unrecorded(&mut state.messages, window.goal);
+            if answered > 0 {
+                self.mark_open(state, breaker);
+            }
+        }
         let mut broken_streak = BrokenStreak::default();
         // Where the first partial answer went, and the pieces collected so far.
         let mut continuation_start: Option<usize> = None;
@@ -1022,6 +1264,15 @@ impl Harness {
         let mut unanswered_thinking = String::new();
         // Beyond Python: the verification gate's progress (`crate::verify`).
         let mut verify_run = crate::verify::VerifyRun::default();
+        // A continued turn that already changed the workspace still owes its check.
+        if let Some(continuation) = continuing {
+            let taken = continuation.open.steps as usize;
+            for step in state.steps.iter().rev().take(taken) {
+                for result in &step.results {
+                    verify_run.saw(&result.name, result.ok);
+                }
+            }
+        }
         // Beyond Python: one reminder per way of going in circles (`crate::stall`).
         let mut stall = crate::stall::StallWatch::new(self.limits.stall_nudge);
 
@@ -1050,13 +1301,7 @@ impl Harness {
             // compacted history. Once per step, never nested.
             window.continuation = continuation_start;
             if let Some(compaction) = self
-                .compact_if_needed(
-                    state,
-                    recall_note.as_deref(),
-                    summary,
-                    &mut breaker,
-                    &mut window,
-                )
+                .compact_if_needed(state, recall_note.as_deref(), summary, breaker, &mut window)
                 .await
             {
                 continuation_start = window.continuation;
@@ -1198,7 +1443,7 @@ impl Harness {
                     completion.usage.input_tokens,
                 );
             }
-            summary.steps = u64::from(breaker.steps());
+            summary.steps = u64::from(breaker.steps() - base_steps);
             summary.add_usage(&completion.usage);
             // Beyond Python: what this call used, and the session so far, for a
             // surface that shows it as it goes (an editor's `usage_update`).
@@ -1281,7 +1526,7 @@ impl Harness {
                             usage: completion.usage,
                         },
                     );
-                    self.checkpoint(state);
+                    self.checkpoint(state, breaker);
                     emit(TurnEvent::Notice(EMPTY_ANSWER_NOTICE));
                     continue;
                 }
@@ -1362,7 +1607,7 @@ impl Harness {
                             usage: completion.usage,
                         },
                     );
-                    self.checkpoint(state);
+                    self.checkpoint(state, breaker);
                     continue;
                 }
             }
@@ -1386,7 +1631,7 @@ impl Harness {
                     continuation_parts.push(text);
                     state.messages.push(message(Role::User, CONTINUE_PROMPT));
                     record_step(state, step);
-                    self.checkpoint(state);
+                    self.checkpoint(state, breaker);
                     self.recorder.event(
                         &sid,
                         "continuation",
@@ -1423,7 +1668,7 @@ impl Harness {
                 {
                     record_step(state, step);
                     state.messages.push(message(Role::User, &feedback));
-                    self.checkpoint(state);
+                    self.checkpoint(state, breaker);
                     continue;
                 }
                 let outcome = step.thought.clone();
@@ -1593,7 +1838,7 @@ impl Harness {
                 state.messages.push(message(Role::User, &found.note()));
             }
             record_step(state, step);
-            self.checkpoint(state);
+            self.checkpoint(state, breaker);
             if self.cancel.is_cancelled() {
                 self.cancelled(state, breaker.steps(), &mut emit);
                 return Ok(output);
@@ -1607,8 +1852,9 @@ impl Harness {
     /// The phase reads `execute` until the turn ends, when every exit sets `done`
     /// or `error`, so a saved state that still says `execute` is a turn cut off.
     /// A failed write loses one checkpoint, never the turn.
-    fn checkpoint(&self, state: &mut AgentState) {
+    fn checkpoint(&self, state: &mut AgentState, breaker: &CircuitBreaker) {
         state.phase = AgentPhase::Execute;
+        self.mark_open(state, breaker);
         if let Some(memory) = &self.memory {
             let _ = memory.persist(state);
         }
@@ -2094,6 +2340,46 @@ fn append_note(result: &mut ToolResult, note: &str) {
         text.push_str("\n\n");
     }
     text.push_str(note);
+}
+
+/// Answer, with [`UNRECORDED_RESULT`], every tool call from `from` on that has no
+/// result in the history, right after its batch's results, and return how many
+/// (beyond Python). A breaker that trips mid-batch returns before the rest of the
+/// batch is recorded, and a provider rejects a history with a call unanswered.
+fn answer_unrecorded(messages: &mut Vec<Message>, from: usize) -> usize {
+    let mut answered = 0;
+    let mut index = from;
+    while index < messages.len() {
+        if messages[index].role != Role::Assistant || messages[index].tool_calls.is_empty() {
+            index += 1;
+            continue;
+        }
+        let mut pending = messages[index].tool_calls.clone();
+        let mut end = index + 1;
+        while end < messages.len() && messages[end].role == Role::Tool {
+            let id = messages[end].tool_call_id.as_deref();
+            pending.retain(|call| Some(call.id.as_str()) != id);
+            end += 1;
+        }
+        for call in pending {
+            let result = ToolResult {
+                error: Some(UNRECORDED_RESULT.to_owned()),
+                ..not_executed(&call, "")
+            };
+            messages.insert(
+                end,
+                Message {
+                    tool_call_id: Some(call.id.clone()),
+                    name: Some(call.name.clone()),
+                    ..message(Role::Tool, &observation(&result))
+                },
+            );
+            end += 1;
+            answered += 1;
+        }
+        index = end;
+    }
+    answered
 }
 
 /// The observation for a call that was not run.

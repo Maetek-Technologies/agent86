@@ -95,6 +95,9 @@ impl Harness {
     ) -> Result<String, HarnessError> {
         self.cancel.clear();
         self.context.clear_skill();
+        // Its messages follow whatever turn was left open, which can no longer be
+        // continued (beyond Python; `docs/checkpointing.md`, tier 2).
+        state.open_turn = None;
         let started = Instant::now();
         let mut output = String::new();
         let mut emit = |event: TurnEvent<'_>| {
@@ -327,6 +330,7 @@ impl Harness {
             Self::specialty_persona(specialty),
             preloaded,
             specialty.temperature,
+            specialty.name.clone(),
         )));
     }
 

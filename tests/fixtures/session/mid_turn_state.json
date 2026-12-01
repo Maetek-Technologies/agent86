@@ -86,5 +86,12 @@
     "cache_read_tokens": 0,
     "cache_creation_tokens": 0
   },
-  "last_turn": null
+  "last_turn": null,
+  "open_turn": {
+    "goal": 0,
+    "messages": 4,
+    "steps": 1,
+    "cost_usd": 0.0,
+    "consecutive_errors": 0
+  }
 }

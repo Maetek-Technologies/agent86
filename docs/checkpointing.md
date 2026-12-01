@@ -1,7 +1,7 @@
 # Checkpointing and resume: recovering a turn without starting over
 
-**Status:** tier 1 implemented (1.0.21); tiers 2 to 4 are design
-**Last updated:** 2026-11-16
+**Status:** tier 1 implemented (1.0.21); tier 2's first slice, `run --continue`, built (2026-12-01, for 1.2.4); tiers 3 and 4 are design
+**Last updated:** 2026-12-01
 
 This document records a recommendation for making agent86 recover from a
 failure partway through a turn more cheaply and more safely. It came out of an
@@ -149,6 +149,41 @@ claim that without measuring.
 - The mid-turn state fixture loads in both implementations.
 
 ### Tier 2: explicit resume
+
+**Built, first slice (2026-12-01, for 1.2.4): `run --session <id> --continue`.**
+The open questions below are settled this way:
+
+- **Where the counts live:** in `state_json`, as `open_turn`
+  (`session::OpenTurn`), which Python's pydantic models ignore and drop on
+  save. A side table would go stale when Python adds a turn; the key cannot.
+  It holds the goal's index (and the goal's text once a compaction inside the
+  turn has folded it away), the history's length when last brought up to date,
+  the breaker's steps, cost, and error streak, and the skill and specialist the
+  turn ran under. It is set while a turn runs, brought up to date at every
+  checkpoint and compaction and when the turn ends, kept on every end but a
+  finished one, and cleared when a turn finishes or another one starts.
+- **What is refused** (`Harness::continuable`): a finished turn; a history that
+  changed since (its length no longer matches, as after another turn); a skill
+  that is no longer there; and a specialist other than the one the turn ran as
+  (`run --agent` must name the same one). Continuing never widens what the turn
+  may do. `run` also refuses a turn whose steps already fill the budget, before
+  any model call, and says to pass `--max-steps`.
+- **The budget:** steps, cost, and the error streak carry over; the wall clock
+  starts again, since the time the turn sat stopped was not work.
+- **Telling the model:** `agent::CONTINUED_NOTE` goes in the system message for
+  the rest of the turn, not in the history.
+- **Calls left unanswered:** a breaker that trips mid-batch returns before the
+  rest of the batch is recorded. A continued turn answers each such call with
+  `agent::UNRECORDED_RESULT` (it may have run) before the first request.
+- **Verification:** the turn's earlier results are replayed into the gate, so a
+  turn that already changed the workspace still owes its check.
+
+The name is `--continue`, not `--resume`: `--resume` already reopens a session.
+Still to come: `/continue` in the terminal interface, the plain loop, and ACP,
+and a way to continue through `sdk`. Tests: `tests/cli_run.rs` (a failed turn
+continued, the budget carried over and refused, a killed run continued, the
+refusals, a specialist's scope) and `tests/agent_loop.rs` (calls a mid-batch
+trip left unrecorded, the error streak and approvals).
 
 **What.** Continue an unfinished turn without a new user goal, for example `run
 --session <id> --resume` and a `/resume` command in the REPL. "Unfinished" means
