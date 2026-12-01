@@ -1,6 +1,6 @@
 # Checkpointing and resume: recovering a turn without starting over
 
-**Status:** tier 1 implemented (1.0.21); tier 2's `run --continue` and `/continue` (terminal and ACP) built (2026-12-01, for 1.2.4); tiers 3 and 4 are design
+**Status:** tier 1 implemented (1.0.21); tier 2 implemented (2026-12-01, for 1.2.4: `run --continue`, `/continue` in the terminal and over ACP, and `sdk`'s `Agent::continue_turn`); tiers 3 and 4 are design
 **Last updated:** 2026-12-01
 
 This document records a recommendation for making agent86 recover from a
@@ -187,12 +187,18 @@ budget, it refuses one and names `/limits steps <n>`. Over ACP,
 `/continue` is advertised with the editor's commands and runs as a turn through
 `prompt`, like `/skill`, so its approvals reach the editor; with
 `session/resume`, a turn cut off by a closed tab or a dead process can be
-continued. Still to come: a way to continue through `sdk`. Tests: `tests/cli_run.rs` (a failed turn
+continued. In `sdk`, `Agent::continue_turn` (and `continue_turn_with_events`) does
+the same for an embedder, `Agent::can_continue` says whether there is anything
+to continue, and `RunError::NotContinuable` says why not. It is a method, not a
+`Turn` variant, because `Turn` is not `#[non_exhaustive]` and the crate is
+published. Tests: `tests/cli_run.rs` (a failed turn
 continued, the budget carried over and refused, a killed run continued, the
 refusals, a specialist's scope) and `tests/agent_loop.rs` (calls a mid-batch
 trip left unrecorded, the error streak and approvals), and `tests/repl.rs`
-(`/continue` after a failure, its refusals, a spent budget), and `tests/acp.rs`
-(`/continue` offered, refused, and run through the prompt path).
+(`/continue` after a failure, its refusals, a spent budget), `tests/acp.rs`
+(`/continue` offered, refused, and run through the prompt path), and
+`crates/agent86-core/tests/sdk.rs` (a turn stopped by its limit, saved,
+continued under a larger budget, then refused).
 
 **What.** Continue an unfinished turn without a new user goal, for example `run
 --session <id> --resume` and a `/resume` command in the REPL. "Unfinished" means
