@@ -514,6 +514,64 @@ async fn run_works_against_ollama_and_local_models_cost_nothing() {
     );
 }
 
+/// An Ollama reply whose reasoning is one character repeated, as a stuck runner
+/// sends: long enough for the reasoning guard to stop it.
+fn ollama_comma_loop() -> Reply {
+    let piece = json!({"message": {"role": "assistant", "content": "", "thinking": ",,,,,,,,"}, "done": false});
+    let mut body = format!("{piece}\n").repeat(400);
+    body.push_str(
+        &json!({"message": {"role": "assistant", "content": ""}, "done": true, "done_reason": "length"})
+            .to_string(),
+    );
+    body.push('\n');
+    Reply::Sse(body)
+}
+
+#[tokio::test]
+async fn an_ollama_reasoning_loop_twice_in_a_turn_hints_at_ollama_stop() {
+    let server = MockServer::start(vec![
+        ollama_show(131_072),
+        ollama_comma_loop(),
+        ollama_comma_loop(),
+    ])
+    .await;
+    let workspace = Workspace::new("ollama-loop-hint");
+    workspace.write_project_config(&format!(
+        "[model]\ndefault = \"ollama:bonsai2.5:27b\"\n\n[providers.ollama]\nbase_url = \"{}\"\n",
+        server.base_url
+    ));
+
+    let output = workspace.run(&["run", "--json", "2+2?"]).await;
+
+    let document: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let text = document["output"].as_str().unwrap();
+    let hint = agent86::agent::ollama_loop_hint("bonsai2.5:27b");
+    assert_eq!(text.matches(hint.as_str()).count(), 1, "{text}");
+    assert!(hint.contains("`ollama stop bonsai2.5:27b`"));
+    // Given at the second loop, after the retry has looped too.
+    let loops: Vec<_> = text.match_indices("repeating itself").collect();
+    assert_eq!(loops.len(), 2, "{text}");
+    assert!(text.find(hint.as_str()).unwrap() > loops[1].0, "{text}");
+}
+
+#[tokio::test]
+async fn a_reasoning_loop_on_another_provider_gives_no_ollama_hint() {
+    let looping = format!("It is 4.\n{}", "\"\n".repeat(2000));
+    let server = MockServer::start(vec![
+        support::sse_reasoning(&looping, ""),
+        support::sse_reasoning(&looping, ""),
+    ])
+    .await;
+    let workspace = Workspace::with_mock_provider("loop-no-hint", &server);
+
+    let output = workspace.run(&["run", "--json", "2+2?"]).await;
+
+    let document: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let text = document["output"].as_str().unwrap();
+    assert_eq!(text.matches("repeating itself").count(), 2, "{text}");
+    assert!(!text.contains("ollama stop"), "{text}");
+}
+
 #[tokio::test]
 async fn ollama_windows_follow_num_ctx_then_the_cap_then_pythons_default() {
     let text = || Reply::Sse(fixture("ollama/text.ndjson"));

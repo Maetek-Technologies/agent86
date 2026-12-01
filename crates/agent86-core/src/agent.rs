@@ -136,6 +136,18 @@ pub const NO_ANSWER_NOTICE: &str = "\n[the model gave no answer]\n";
 pub const REASONING_LOOP_NOTICE: &str =
     "\n[the model's reasoning was repeating itself; stopped it]\n";
 
+/// Said, beyond Python, when an Ollama model's reasoning loops a second time in a
+/// turn. Ollama's runner can get into a state where every reply is the same
+/// character repeated (seen with a 2-bit model and a 4-bit KV cache on ROCm), and
+/// it stays there for every request until the model is unloaded, so asking again
+/// cannot help; `ollama stop` unloads it.
+pub fn ollama_loop_hint(model: &str) -> String {
+    format!(
+        "[if Ollama keeps doing this, its runner may be stuck: \
+         `ollama stop {model}` unloads the model, and the next request loads it fresh]\n"
+    )
+}
+
 /// What a cancelled turn says, as Python's `_cancelled`.
 pub const CANCELLED_NOTICE: &str = "\n[cancelled]\n";
 
@@ -1262,6 +1274,9 @@ impl Harness {
         let mut nudged = false;
         let mut ask_again = false;
         let mut unanswered_thinking = String::new();
+        // Beyond Python: replies stopped as reasoning loops this turn, for the
+        // Ollama hint (`ollama_loop_hint`), given once, at the second.
+        let mut reasoning_loops = 0u32;
         // Beyond Python: the verification gate's progress (`crate::verify`).
         let mut verify_run = crate::verify::VerifyRun::default();
         // A continued turn that already changed the workspace still owes its check.
@@ -1472,6 +1487,10 @@ impl Harness {
 
             if completion.stop_reason.as_deref() == Some(REASONING_LOOP) {
                 emit(TurnEvent::Notice(REASONING_LOOP_NOTICE));
+                reasoning_loops += 1;
+                if reasoning_loops == 2 && provider.name() == "ollama" {
+                    emit(TurnEvent::Notice(&ollama_loop_hint(provider.model())));
+                }
             }
             // Beyond Python: the provider ended the reply itself (Gemini's SAFETY,
             // RECITATION, ...; an OpenAI-compatible content filter; a model's
