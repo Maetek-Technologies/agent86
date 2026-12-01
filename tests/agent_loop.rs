@@ -3327,24 +3327,21 @@ fn harness_for(server: &MockServer, workspace: &Workspace, limits: LimitsConfig)
     }
 }
 
-#[tokio::test]
-async fn a_continued_turn_answers_the_calls_a_mid_batch_trip_left_unrecorded() {
-    // Beyond Python (checkpointing tier 2): the breaker trips on the batch's second
-    // failure and returns before the third call's result is recorded. Continuing
-    // answers it as unrecorded, so the provider gets a history with every call
-    // answered, and the error streak carries over.
-    let missing = |id: &str| (id.to_owned(), r#"{"path": "missing.txt"}"#);
-    let calls = [missing("a"), missing("b"), missing("c")];
-    let calls: Vec<(&str, &str, &str)> = calls
-        .iter()
-        .map(|(id, args)| (id.as_str(), "read_file", *args))
-        .collect();
-    let server = MockServer::start(vec![
-        sse_tool_calls(&calls),
-        sse_text("Nothing to read.", "stop"),
-    ])
-    .await;
-    let workspace = Workspace::new("continue-unrecorded");
+/// Three reads of a missing file in one batch: with `max_consecutive_errors: 1`
+/// the breaker trips on the second.
+async fn trip_mid_batch(
+    name: &str,
+    then: Vec<Reply>,
+) -> (MockServer, Workspace, Harness, AgentState) {
+    let missing = r#"{"path": "missing.txt"}"#;
+    let mut replies = vec![sse_tool_calls(&[
+        ("a", "read_file", missing),
+        ("b", "read_file", missing),
+        ("c", "read_file", missing),
+    ])];
+    replies.extend(then);
+    let server = MockServer::start(replies).await;
+    let workspace = Workspace::new(name);
     let harness = harness_for(
         &server,
         &workspace,
@@ -3355,12 +3352,46 @@ async fn a_continued_turn_answers_the_calls_a_mid_batch_trip_left_unrecorded() {
     );
     let mut state = AgentState::new();
     let tripped = harness.run_turn(&mut state, "Read it", |_| {}).await;
-    assert!(matches!(tripped, Err(HarnessError::CircuitTripped(_))));
+    assert_eq!(
+        tripped.unwrap_err().to_string(),
+        "Circuit tripped: aborted after 2 consecutive tool errors"
+    );
+    (server, workspace, harness, state)
+}
+
+#[tokio::test]
+async fn a_batch_the_breaker_trips_in_still_records_every_result() {
+    // Beyond Python, which returns at the trip and leaves the third call (which
+    // already ran) unanswered, so a provider rejects the next request.
+    let (_server, _workspace, _harness, state) = trip_mid_batch("trip-records-all", vec![]).await;
+    let answered: Vec<&str> = state
+        .messages
+        .iter()
+        .filter_map(|message| message.tool_call_id.as_deref())
+        .collect();
+    assert_eq!(answered, ["a", "b", "c"]);
+    let third = state.messages.last().unwrap();
+    assert!(third.content.contains("missing.txt"), "{}", third.content);
+    assert_eq!(state.steps.last().unwrap().results.len(), 3);
+}
+
+#[tokio::test]
+async fn a_continued_turn_answers_calls_an_older_save_left_unrecorded() {
+    // Beyond Python (checkpointing tier 2): a session saved by an earlier version,
+    // whose tripped batch left its third call without a result. Continuing answers
+    // it as unrecorded, so the provider gets a history with every call answered,
+    // and the error streak carries over.
+    let (server, _workspace, harness, mut state) = trip_mid_batch(
+        "continue-unrecorded",
+        vec![sse_text("Nothing to read.", "stop")],
+    )
+    .await;
     assert_eq!(state.phase, AgentPhase::Error);
-    let open = state.open_turn.clone().unwrap();
+    // What the earlier version saved: no third result.
+    state.messages.pop();
+    let open = state.open_turn.as_mut().unwrap();
+    open.messages -= 1;
     assert_eq!((open.steps, open.consecutive_errors), (1, 2));
-    // user, assistant with three calls, two results: the third was never recorded.
-    assert_eq!(state.messages.len(), 4);
 
     let continuation = harness.continuable(&state).unwrap();
     let mut events = Vec::new();

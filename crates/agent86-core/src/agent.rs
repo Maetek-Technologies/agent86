@@ -149,7 +149,8 @@ pub const CONTINUED_NOTE: &str = "This turn stopped before it finished and is no
      their results being recorded. Check the current state before relying on earlier results.";
 
 /// The error a call gets on a continued turn when the turn stopped before its
-/// result was recorded (a circuit breaker that tripped mid-batch). It may have run.
+/// result was recorded (a circuit breaker that tripped mid-batch, before agent86
+/// recorded the rest of the batch; Python still stops there). It may have run.
 pub const UNRECORDED_RESULT: &str =
     "No result was recorded: the turn stopped before it was. The call may have run.";
 
@@ -172,6 +173,19 @@ pub struct Continuation {
     goal_text: String,
     skill: Option<Arc<crate::skills::Skill>>,
 }
+
+/// Equal when they continue the same turn from the same place; for a command's
+/// result, which is compared in tests.
+impl PartialEq for Continuation {
+    fn eq(&self, other: &Self) -> bool {
+        self.open == other.open
+            && self.goal_text == other.goal_text
+            && self.skill.as_ref().map(|skill| &skill.name)
+                == other.skill.as_ref().map(|skill| &skill.name)
+    }
+}
+
+impl Eq for Continuation {}
 
 impl Continuation {
     /// The steps the turn has taken so far, which count against its budget.
@@ -1730,8 +1744,32 @@ impl Harness {
             }
             // Questions shown as text (ADR 0006's text fallback), which end the turn.
             let mut asked_in_text: Option<String> = None;
+            // Beyond Python: once the breaker trips, the rest of the batch (which
+            // already ran) is still recorded, so no call is left unanswered.
+            let mut tripped: Option<HarnessError> = None;
             for (call, (result, delegated)) in tool_calls.iter().zip(results) {
                 summary.tool_calls += 1;
+                if tripped.is_some() {
+                    // It ran, so its result is kept, but nothing more is drawn or
+                    // asked once the turn is over.
+                    let content = self.observe(call, &result, step_budget, &sid);
+                    emit(TurnEvent::ToolResult {
+                        call,
+                        result: &result,
+                        observation: &content,
+                        text: &format!("[tool] {} -> {}\n", call.name, summarize(&result)),
+                    });
+                    state.messages.push(Message {
+                        tool_call_id: Some(call.id.clone()),
+                        name: Some(call.name.clone()),
+                        ..message(Role::Tool, &content)
+                    });
+                    step.results.push(result);
+                    summary.add_usage(&delegated);
+                    step.usage = step.usage + delegated;
+                    breaker.record_cost(delegated.cost_usd);
+                    continue;
+                }
                 // What render_ui drew goes to the surface, never to the session or
                 // the trace (the call's arguments already hold it).
                 #[cfg(feature = "agent86ui")]
@@ -1773,20 +1811,7 @@ impl Harness {
                 summary.add_usage(&delegated);
                 step.usage = step.usage + delegated;
                 breaker.record_cost(delegated.cost_usd);
-                let (content, findings) = self.guardrails.observe(observation(&result));
-                // Beyond Python: no result takes more than its share of the window.
-                let content = self.cap_result(content, step_budget);
-                if let Some(findings) = findings {
-                    self.recorder.event(
-                        &sid,
-                        "guardrail",
-                        vec![
-                            ("stage", json!("observation")),
-                            ("tool", json!(call.name)),
-                            ("findings", json!(findings)),
-                        ],
-                    );
-                }
+                let content = self.observe(call, &result, step_budget, &sid);
                 emit(TurnEvent::ToolResult {
                     call,
                     result: &result,
@@ -1802,10 +1827,13 @@ impl Harness {
                 verify_run.saw(&call.name, ok);
                 stall.saw(call, &result, &content);
                 step.results.push(result);
-                if let Err(tripped) = breaker.record_tool_result(ok) {
-                    record_step(state, step);
-                    return Err(tripped);
+                if let Err(error) = breaker.record_tool_result(ok) {
+                    tripped = Some(error);
                 }
+            }
+            if let Some(error) = tripped {
+                record_step(state, step);
+                return Err(error);
             }
             // ADR 0006's text fallback: the questions are the agent's message, kept
             // as an ordinary assistant message after the results (so the history
@@ -1930,6 +1958,25 @@ impl Harness {
             "context_age",
             vec![("aged", json!(aged)), ("budget", json!(budget))],
         );
+    }
+
+    /// What the model sees of `result`: through the observation guardrail (its
+    /// findings recorded), then cut to its share of the window (beyond Python).
+    fn observe(&self, call: &ToolCall, result: &ToolResult, budget: u64, sid: &str) -> String {
+        let (content, findings) = self.guardrails.observe(observation(result));
+        let content = self.cap_result(content, budget);
+        if let Some(findings) = findings {
+            self.recorder.event(
+                sid,
+                "guardrail",
+                vec![
+                    ("stage", json!("observation")),
+                    ("tool", json!(call.name)),
+                    ("findings", json!(findings)),
+                ],
+            );
+        }
+        content
     }
 
     fn cancelled(&self, state: &mut AgentState, steps: u32, emit: &mut impl FnMut(TurnEvent<'_>)) {
@@ -2344,8 +2391,9 @@ fn append_note(result: &mut ToolResult, note: &str) {
 
 /// Answer, with [`UNRECORDED_RESULT`], every tool call from `from` on that has no
 /// result in the history, right after its batch's results, and return how many
-/// (beyond Python). A breaker that trips mid-batch returns before the rest of the
-/// batch is recorded, and a provider rejects a history with a call unanswered.
+/// (beyond Python). A breaker that tripped mid-batch returned before the rest of
+/// the batch was recorded (Python's loop and agent86's before 1.2.4 both did), and
+/// a provider rejects a history with a call unanswered.
 fn answer_unrecorded(messages: &mut Vec<Message>, from: usize) -> usize {
     let mut answered = 0;
     let mut index = from;

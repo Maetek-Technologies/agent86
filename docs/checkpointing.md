@@ -1,6 +1,6 @@
 # Checkpointing and resume: recovering a turn without starting over
 
-**Status:** tier 1 implemented (1.0.21); tier 2's first slice, `run --continue`, built (2026-12-01, for 1.2.4); tiers 3 and 4 are design
+**Status:** tier 1 implemented (1.0.21); tier 2's `run --continue` and the terminal's `/continue` built (2026-12-01, for 1.2.4); tiers 3 and 4 are design
 **Last updated:** 2026-12-01
 
 This document records a recommendation for making agent86 recover from a
@@ -172,18 +172,23 @@ The open questions below are settled this way:
   starts again, since the time the turn sat stopped was not work.
 - **Telling the model:** `agent::CONTINUED_NOTE` goes in the system message for
   the rest of the turn, not in the history.
-- **Calls left unanswered:** a breaker that trips mid-batch returns before the
-  rest of the batch is recorded. A continued turn answers each such call with
-  `agent::UNRECORDED_RESULT` (it may have run) before the first request.
+- **Calls left unanswered:** a breaker that trips mid-batch used to return
+  before the rest of the batch was recorded (Python still does). The loop now
+  records the rest of the batch first, and a continued turn answers any call an
+  older save left without a result with `agent::UNRECORDED_RESULT` (it may have
+  run) before the first request.
 - **Verification:** the turn's earlier results are replayed into the gate, so a
   turn that already changed the workspace still owes its check.
 
 The name is `--continue`, not `--resume`: `--resume` already reopens a session.
-Still to come: `/continue` in the terminal interface, the plain loop, and ACP,
-and a way to continue through `sdk`. Tests: `tests/cli_run.rs` (a failed turn
+`/continue` does the same in the terminal interface and the plain loop. It
+takes no message; in the plain loop, which cannot offer to raise a spent step
+budget, it refuses one and names `/limits steps <n>`. Still to come:
+`/continue` over ACP, and a way to continue through `sdk`. Tests: `tests/cli_run.rs` (a failed turn
 continued, the budget carried over and refused, a killed run continued, the
 refusals, a specialist's scope) and `tests/agent_loop.rs` (calls a mid-batch
-trip left unrecorded, the error streak and approvals).
+trip left unrecorded, the error streak and approvals), and `tests/repl.rs`
+(`/continue` after a failure, its refusals, a spent budget).
 
 **What.** Continue an unfinished turn without a new user goal, for example `run
 --session <id> --resume` and a `/resume` command in the REPL. "Unfinished" means
