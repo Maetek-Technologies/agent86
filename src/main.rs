@@ -70,7 +70,14 @@ enum Command {
     /// Run a single goal non-interactively (scriptable).
     Run {
         /// The goal for the agent to accomplish.
-        goal: String,
+        #[arg(required_unless_present = "continue_turn")]
+        goal: Option<String>,
+
+        /// Continue the session's unfinished last turn (one that failed, was
+        /// cancelled, or was cut off) from its last step, with no new goal. Its
+        /// step budget and cost carry over; --max-steps allows more.
+        #[arg(long = "continue", requires = "session", conflicts_with_all = ["goal", "skill"])]
+        continue_turn: bool,
 
         /// Emit structured JSON output.
         #[arg(long = "json")]
@@ -392,6 +399,7 @@ fn main() -> ExitCode {
     match cli.command {
         Some(Command::Run {
             goal,
+            continue_turn,
             json,
             output,
             yes,
@@ -451,7 +459,8 @@ fn main() -> ExitCode {
                 }
             }
             let goal = Goal {
-                text: &goal,
+                text: goal.as_deref().unwrap_or_default(),
+                continue_turn,
                 skill: skill.as_deref(),
                 agent: specialty,
                 pin_model: model_flag,
@@ -511,6 +520,8 @@ fn main() -> ExitCode {
 /// Python).
 struct Goal<'a> {
     text: &'a str,
+    /// `--continue`: no goal; the session's unfinished turn goes on (beyond Python).
+    continue_turn: bool,
     skill: Option<&'a str>,
     /// `--agent`: the specialty that is the run's main agent.
     agent: Option<std::sync::Arc<agent86::agents_def::Specialty>>,
@@ -576,6 +587,7 @@ fn run(
         },
         None => None,
     };
+    let continue_turn = goal.continue_turn;
     let goal = goal.text;
     for kind in LimitKind::ALL {
         if let Some(value) = limits.get(kind) {
@@ -618,6 +630,15 @@ fn run(
     };
     let mut state = match resumed {
         Some(state) => state,
+        // `--continue` needs the session it names.
+        None if continue_turn => {
+            stderr.error(&format!(
+                "no session '{}' to continue",
+                agent86::escape::show_controls(session.unwrap_or_default())
+            ));
+            stderr.dim("agent86 lists recent sessions with /sessions; run --session <id> <goal> starts a new turn");
+            return ExitCode::from(1);
+        }
         None => {
             let state = AgentState::new();
             persist(store.as_ref(), &state, as_json, stderr);
@@ -625,18 +646,48 @@ fn run(
         }
     };
 
+    // Beyond Python (checkpointing tier 2): what `--continue` goes on from, checked
+    // before any model is called.
+    let continuation = match continue_turn {
+        false => None,
+        true => match harness.continuable(&state) {
+            Ok(continuation) => {
+                let budget = harness.max_steps();
+                if continuation.steps() >= budget {
+                    stderr.error(&format!(
+                        "the turn has already taken {} steps, its whole budget of {budget}",
+                        continuation.steps()
+                    ));
+                    stderr.dim("pass --max-steps with a larger number to allow more");
+                    return ExitCode::from(1);
+                }
+                Some(continuation)
+            }
+            Err(refusal) => {
+                stderr.error(&refusal.to_string());
+                stderr.dim("run --session <id> <goal> starts a new turn instead");
+                return ExitCode::from(1);
+            }
+        },
+    };
+
     let mut printer = RunPrinter::new((!as_json).then_some(config.run.output), stderr);
     let on_event = |event: TurnEvent<'_>| printer.event(event);
-    let result = match &skill {
-        // The trace records the run as the command a terminal would take.
-        Some(skill) => runtime.block_on(harness.run_skill_turn(
-            &mut state,
-            skill,
-            goal,
-            &format!("/skill {} {goal}", skill.name),
-            on_event,
-        )),
-        None => runtime.block_on(harness.run_turn_events(&mut state, goal, goal, on_event)),
+    let result = match (&continuation, &skill) {
+        (Some(continuation), _) => {
+            runtime.block_on(harness.continue_turn(&mut state, continuation, on_event))
+        }
+        (None, skill) => match skill {
+            // The trace records the run as the command a terminal would take.
+            Some(skill) => runtime.block_on(harness.run_skill_turn(
+                &mut state,
+                skill,
+                goal,
+                &format!("/skill {} {goal}", skill.name),
+                on_event,
+            )),
+            None => runtime.block_on(harness.run_turn_events(&mut state, goal, goal, on_event)),
+        },
     };
     // Saved whether the turn finished or failed, so the session stays resumable.
     persist(store.as_ref(), &state, as_json, stderr);

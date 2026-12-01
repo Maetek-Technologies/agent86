@@ -159,6 +159,266 @@ async fn a_run_killed_mid_turn_keeps_its_finished_steps_for_the_next_one() {
     assert_eq!(contents.last().copied(), Some("Go on"));
 }
 
+/// The workspace's one saved session: its id and state.
+fn only_session(workspace: &Workspace) -> (String, agent86::session::AgentState) {
+    let store = agent86::session::SessionStore::open(
+        &workspace
+            .root
+            .join("home")
+            .join(".agent86")
+            .join("memory.db"),
+    )
+    .unwrap();
+    let sessions = store.recent_sessions(5).unwrap();
+    assert_eq!(sessions.len(), 1);
+    let id = sessions[0].session_id.clone();
+    let state = store.load(&id).unwrap().unwrap();
+    (id, state)
+}
+
+/// What request `index` sent: each message's role and content.
+fn sent_messages(server: &MockServer, index: usize) -> Vec<(String, String)> {
+    server.requests()[index].body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|message| {
+            (
+                message["role"].as_str().unwrap_or_default().to_owned(),
+                message["content"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn server_error() -> Reply {
+    Reply::Status {
+        status: 400,
+        headers: Vec::new(),
+        body: "{\"error\":{\"message\":\"bad gateway upstream\"}}".to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn run_continue_goes_on_from_a_failed_turn_without_a_new_message() {
+    // Beyond Python (checkpointing tier 2): the provider fails on the turn's second
+    // request; `--continue` sends the history as it stood, with no new user
+    // message, and tells the model in its system message that time has passed.
+    let server = MockServer::start(vec![
+        sse_tool_calls(&[("a", "read_file", r#"{"path":"notes.txt"}"#)]),
+        server_error(),
+        sse_text("The notes say: remember the milk.", "stop"),
+    ])
+    .await;
+    let workspace = Workspace::with_mock_provider("continue-failed", &server);
+    std::fs::write(workspace.project().join("notes.txt"), "remember the milk\n").unwrap();
+
+    let failed = workspace.run(&["run", "Read the notes"]).await;
+    assert_eq!(failed.status.code(), Some(1));
+    let (id, saved) = only_session(&workspace);
+    assert_eq!(saved.phase, agent86::types::AgentPhase::Error);
+    let open = saved
+        .open_turn
+        .clone()
+        .expect("the failed turn is left open");
+    assert_eq!((open.goal, open.steps, open.messages), (0, 1, 3));
+
+    let output = workspace
+        .run(&["run", "--session", &id, "--continue", "--json"])
+        .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let document: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let keys: Vec<&String> = document.as_object().unwrap().keys().collect();
+    assert_eq!(
+        keys,
+        ["session_id", "output", "steps", "usage", "turn", "final"]
+    );
+    assert_eq!(document["final"], "The notes say: remember the milk.");
+    assert!(document["output"]
+        .as_str()
+        .unwrap()
+        .starts_with(&agent86::agent::continued_notice(1)));
+    // This run took one step; the session holds both.
+    assert_eq!(document["turn"]["steps"], 1);
+    assert_eq!(document["steps"], 2);
+
+    let sent = sent_messages(&server, 2);
+    assert!(
+        sent[0].1.contains(agent86::agent::CONTINUED_NOTE),
+        "{sent:?}"
+    );
+    let roles: Vec<&str> = sent.iter().map(|(role, _)| role.as_str()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+    assert_eq!(sent[1].1, "Read the notes");
+    assert!(sent[3].1.contains("remember the milk"));
+
+    let (_, finished) = only_session(&workspace);
+    assert_eq!(finished.phase, agent86::types::AgentPhase::Done);
+    assert_eq!(finished.open_turn, None);
+    // A finished turn has nothing left to continue.
+    let again = workspace
+        .run(&["run", "--session", &id, "--continue"])
+        .await;
+    assert_eq!(again.status.code(), Some(1));
+    assert!(
+        stderr(&again).contains("there is no unfinished turn to continue"),
+        "{}",
+        stderr(&again)
+    );
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn run_continue_carries_the_step_budget_over() {
+    // Stopping and continuing never resets the budget: the turn's first run spent
+    // both its steps, so continuing under the same budget is refused before any
+    // model call, and a larger `--max-steps` lets it go on from step 2.
+    let server = MockServer::start(vec![
+        sse_tool_calls(&[("a", "list_dir", r#"{"path":"."}"#)]),
+        sse_tool_calls(&[("b", "list_dir", r#"{"path":"."}"#)]),
+        sse_text("Done looking.", "stop"),
+    ])
+    .await;
+    let workspace = Workspace::with_mock_provider("continue-budget", &server);
+
+    let tripped = workspace
+        .run(&["run", "--max-steps", "2", "Look around"])
+        .await;
+    assert_eq!(tripped.status.code(), Some(1));
+    assert!(
+        stderr(&tripped).contains("step budget reached (2 steps)"),
+        "{}",
+        stderr(&tripped)
+    );
+    let (id, saved) = only_session(&workspace);
+    assert_eq!(saved.open_turn.as_ref().map(|open| open.steps), Some(2));
+
+    let refused = workspace
+        .run(&["run", "--session", &id, "--continue", "--max-steps", "2"])
+        .await;
+    assert_eq!(refused.status.code(), Some(1));
+    let errors = stderr(&refused);
+    assert!(
+        errors.contains("the turn has already taken 2 steps, its whole budget of 2"),
+        "{errors}"
+    );
+    assert!(errors.contains("--max-steps"), "{errors}");
+    assert_eq!(server.requests().len(), 2, "no model call for a refusal");
+
+    let output = workspace
+        .run(&["run", "--session", &id, "--continue", "--max-steps", "3"])
+        .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), "Done looking.");
+}
+
+#[tokio::test]
+async fn run_continue_goes_on_from_a_run_that_was_killed() {
+    // A process that died leaves the turn in `execute` at its last checkpoint.
+    let server = MockServer::start(vec![
+        sse_tool_calls(&[("a", "read_file", r#"{"path":"notes.txt"}"#)]),
+        Reply::StallAfter(String::new()),
+        sse_text("Carried on.", "stop"),
+    ])
+    .await;
+    let workspace = Workspace::with_mock_provider("continue-killed", &server);
+    std::fs::write(workspace.project().join("notes.txt"), "remember the milk\n").unwrap();
+    let mut child = workspace
+        .command(&["run", "Read the notes"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while server.requests().len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the second request never came"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let (id, saved) = only_session(&workspace);
+    assert_eq!(saved.phase, agent86::types::AgentPhase::Execute);
+
+    let output = workspace
+        .run(&["run", "--session", &id, "--continue"])
+        .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(stdout(&output).trim(), "Carried on.");
+    let sent = sent_messages(&server, 2);
+    assert_eq!(sent.last().unwrap().0, "tool", "{sent:?}");
+}
+
+#[tokio::test]
+async fn run_continue_refuses_a_changed_history_and_bad_arguments() {
+    let server = MockServer::start(vec![
+        sse_tool_calls(&[("a", "list_dir", r#"{"path":"."}"#)]),
+        server_error(),
+        sse_text("Hello.", "stop"),
+    ])
+    .await;
+    let workspace = Workspace::with_mock_provider("continue-refused", &server);
+    let failed = workspace.run(&["run", "Look around"]).await;
+    assert_eq!(failed.status.code(), Some(1));
+    let (id, _) = only_session(&workspace);
+
+    // `--continue` takes no goal, needs `--session`, and names a session that exists.
+    let with_goal = workspace
+        .run(&["run", "--session", &id, "--continue", "more"])
+        .await;
+    assert_eq!(with_goal.status.code(), Some(2));
+    let without_session = workspace.run(&["run", "--continue"]).await;
+    assert_eq!(without_session.status.code(), Some(2));
+    let unknown = workspace
+        .run(&["run", "--session", "nosuchsession", "--continue"])
+        .await;
+    assert_eq!(unknown.status.code(), Some(1));
+    assert!(
+        stderr(&unknown).contains("no session 'nosuchsession' to continue"),
+        "{}",
+        stderr(&unknown)
+    );
+
+    // A new turn on the session leaves the failed one beyond continuing.
+    let next = workspace.run(&["run", "--session", &id, "Hi"]).await;
+    assert!(next.status.success(), "{}", stderr(&next));
+    let refused = workspace
+        .run(&["run", "--session", &id, "--continue"])
+        .await;
+    assert_eq!(refused.status.code(), Some(1));
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn run_continue_keeps_a_specialists_scope() {
+    // A turn that ran as a specialist is continued only as that specialist, so
+    // continuing never widens what it may call.
+    let server = MockServer::start(vec![server_error()]).await;
+    let workspace = Workspace::with_mock_provider("continue-agent", &server);
+    let failed = workspace
+        .run(&["run", "--agent", "researcher", "Look around"])
+        .await;
+    assert_eq!(failed.status.code(), Some(1), "{}", stderr(&failed));
+    let (id, saved) = only_session(&workspace);
+    assert_eq!(
+        saved.open_turn.and_then(|open| open.agent).as_deref(),
+        Some("researcher")
+    );
+
+    let refused = workspace
+        .run(&["run", "--session", &id, "--continue"])
+        .await;
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        stderr(&refused).contains("continue it as that specialist (run --agent researcher)"),
+        "{}",
+        stderr(&refused)
+    );
+    assert_eq!(server.requests().len(), 1);
+}
+
 fn text(bytes: &[u8]) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }

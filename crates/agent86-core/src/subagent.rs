@@ -243,9 +243,9 @@ pub struct SubagentState {
     observer: Mutex<Option<SubagentObserver>>,
 }
 
-/// A specialty running as the main agent: its persona, preloaded skills, and
-/// temperature.
-type MainSpecialty = (String, Vec<Arc<crate::skills::Skill>>, Option<f32>);
+/// A specialty running as the main agent: its persona, preloaded skills,
+/// temperature, and name.
+type MainSpecialty = (String, Vec<Arc<crate::skills::Skill>>, Option<f32>, String);
 
 impl SubagentState {
     pub(crate) fn set_main(&self, main: Option<MainSpecialty>) {
@@ -277,6 +277,11 @@ impl SubagentState {
 
     pub(crate) fn next_run(&self) -> u64 {
         self.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+
+    /// The name of the specialty running as the main agent (`run --agent`), if any.
+    pub fn main_name(&self) -> Option<String> {
+        self.main().map(|main| main.3)
     }
 
     pub(crate) fn main(&self) -> Option<MainSpecialty> {
