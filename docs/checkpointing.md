@@ -1,6 +1,6 @@
 # Checkpointing and resume: recovering a turn without starting over
 
-**Status:** tier 1 implemented (1.0.21); tier 2 implemented (2026-12-01, for 1.2.4: `run --continue`, `/continue` in the terminal and over ACP, and `sdk`'s `Agent::continue_turn`); tiers 3 and 4 are design
+**Status:** tier 1 implemented (1.0.21); tier 2 implemented (2026-12-01, released in 1.3.0: `run --continue`, `/continue` in the terminal and over ACP, and `sdk`'s `Agent::continue_turn`); tiers 3 and 4 are design
 **Last updated:** 2026-12-01
 
 This document records a recommendation for making agent86 recover from a
@@ -150,7 +150,7 @@ claim that without measuring.
 
 ### Tier 2: explicit resume
 
-**Built, first slice (2026-12-01, for 1.2.4): `run --session <id> --continue`.**
+**Built, first slice (2026-12-01, released in 1.3.0): `run --session <id> --continue`.**
 The open questions below are settled this way:
 
 - **Where the counts live:** in `state_json`, as `open_turn`
