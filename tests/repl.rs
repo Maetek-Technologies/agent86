@@ -808,3 +808,75 @@ async fn agents_lists_specialties_and_agent_runs_one_without_the_main_agent() {
         "{system}"
     );
 }
+
+#[tokio::test]
+async fn continue_goes_on_with_a_turn_that_failed_and_refuses_otherwise() {
+    // Beyond Python (checkpointing tier 2): the provider fails on the turn's second
+    // request; `/continue` sends the history as it stood, with no new user message.
+    let server = MockServer::start(vec![
+        support::sse_tool_calls(&[("a", "list_dir", "{}")]),
+        Reply::Status {
+            status: 400,
+            headers: Vec::new(),
+            body: "{\"error\": \"bad request\"}".to_owned(),
+        },
+        sse_text("Looked around.", "stop"),
+    ])
+    .await;
+    let workspace = Workspace::new("continue", &server);
+
+    let output = workspace
+        .repl(
+            &[],
+            "/continue\nLook around\n/continue more\n/continue\n/continue\n",
+        )
+        .await;
+
+    assert!(output.status.success());
+    let text = stdout(&output);
+    let nothing = "there is no unfinished turn to continue: the session's last turn finished";
+    // Before any turn, and after the turn finished.
+    assert_eq!(text.matches(nothing).count(), 2, "{text}");
+    assert!(text.contains("error: "), "{text}");
+    assert!(
+        text.contains("/continue takes no message; send one on its own to start a new turn"),
+        "{text}"
+    );
+    assert!(
+        text.contains("[continuing the turn after step 1]"),
+        "{text}"
+    );
+    assert!(text.contains("Looked around."), "{text}");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(last_user_message(&requests[2]), "Look around");
+    let last = requests[2].body["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(last["role"], "tool", "{last}");
+}
+
+#[tokio::test]
+async fn continue_says_when_the_budget_is_spent() {
+    // The plain loop cannot offer to raise a budget, so `/continue` says how.
+    let server = MockServer::start(vec![support::sse_tool_calls(&[("a", "list_dir", "{}")])]).await;
+    let workspace = Workspace::new("continue-budget", &server);
+
+    let output = workspace
+        .repl(&[], "/limits steps 1\nLook around\n/continue\n")
+        .await;
+
+    let text = stdout(&output);
+    assert!(text.contains("step budget reached (1 steps)"), "{text}");
+    assert!(
+        text.contains(
+            "the turn has already taken 1 steps, its whole budget of 1; /limits steps <n> allows more"
+        ),
+        "{text}"
+    );
+    assert_eq!(server.requests().len(), 1);
+}
