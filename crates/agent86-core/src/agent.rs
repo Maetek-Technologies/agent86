@@ -36,7 +36,7 @@ use crate::memory::working::{
     SUMMARY_SYSTEM_PROMPT,
 };
 use crate::observability::Recorder;
-use crate::prompt::time_note;
+use crate::prompt::{time_note, with_turn_note};
 use crate::provider::reasoning::REASONING_LOOP;
 use crate::provider::{Provider, ProviderError};
 use crate::pyjson::{python_float_repr, python_json_dumps};
@@ -419,8 +419,8 @@ pub struct Harness {
     /// Live MCP servers; their section of the system message is rebuilt for every
     /// request, because servers drop, reconnect, and change their tools mid-turn.
     pub mcp: Option<std::sync::Arc<crate::mcp::McpManager>>,
-    /// Long-term memory: past episodes are recalled into each turn's system
-    /// message and every finished turn is recorded; `None` runs statelessly.
+    /// Long-term memory: past episodes are recalled into each turn's message
+    /// (Python puts them in the system message) and every finished turn is recorded; `None` runs statelessly.
     pub memory: Option<crate::session::SessionStore>,
     /// Stops the running turn at its next safe point.
     pub cancel: CancelToken,
@@ -436,16 +436,18 @@ pub struct Harness {
 
 impl Harness {
     /// The system message for the next request: the prompt plus, when MCP servers
-    /// are live, their section, then the turn's recall note, as Python's
-    /// `_system_content`. Beyond Python, the names of the secrets the user entered
-    /// come before the recall note, when there are any.
-    pub(crate) fn system_message(&self, extra: Option<&str>) -> Message {
+    /// are live, their section, as Python's `_system_content`. Beyond Python, the
+    /// names of the secrets the user entered come after it, when there are any,
+    /// and the turn's recall note and time ride on the turn's message instead
+    /// (`crate::prompt::with_turn_note`), so the system message stays the same
+    /// from turn to turn and a provider's prompt cache keeps its prefix.
+    pub(crate) fn system_message(&self) -> Message {
         let offered = self.delegation_offered(&self.context, 0);
         // Beyond Python: under `run --agent`, the specialty's filtered prompt.
         if let Some((persona, preloaded, _)) = self.subagents.main() {
-            return self.filtered_system(&persona, &self.context, &preloaded, offered, extra);
+            return self.filtered_system(&persona, &self.context, &preloaded, offered, None);
         }
-        self.system_for(&self.context, offered, extra)
+        self.system_for(&self.context, offered, None)
     }
 
     /// [`Harness::system_message`] for `ctx`, an unrestricted context (the main
@@ -686,7 +688,6 @@ impl Harness {
     async fn compact_if_needed(
         &self,
         state: &mut AgentState,
-        extra_system: Option<&str>,
         summary: &mut TurnSummary,
         breaker: &mut CircuitBreaker,
         window: &mut TurnWindow<'_>,
@@ -694,7 +695,7 @@ impl Harness {
         if self.limits.compaction != CompactionMode::Summarize {
             return None;
         }
-        let system = self.system_message(extra_system);
+        let system = self.system_message();
         let budget = self.context_budget(&system, &self.request_tools());
         // Beyond Python: judged on what a request would carry, so a history that
         // fits once its older results are aged costs no summary.
@@ -988,17 +989,20 @@ impl Harness {
             .memory
             .as_ref()
             .and_then(|memory| memory.recall_note(goal));
-        // Beyond Python: the time the turn started, then what was recalled.
+        // Beyond Python: the time the turn started, then what was recalled, on the
+        // turn's own message rather than the system message, so every request
+        // starts the same and a local server's prompt cache holds (`with_turn_note`).
         let time = time_note(&jiff::ZonedDateTime::now());
-        let recall_note = Some(match recall_note {
+        let note = match recall_note {
             Some(recalled) => format!("{time}\n\n{recalled}"),
             None => time,
-        });
+        };
+        let noted = with_turn_note(goal, &note);
         // Where this turn begins. Its message is never summarized away nor left out
         // of a request (beyond Python, whose fitting drops it first in a long turn);
         // compaction may reach past it, keeping it verbatim.
         let mut window = TurnWindow {
-            goal_text: goal,
+            goal_text: &noted,
             goal: state.messages.len(),
             continuation: None,
             retry_at: None,
@@ -1006,7 +1010,7 @@ impl Harness {
             trimmed: 0,
             aged: 0,
         };
-        state.messages.push(message(Role::User, goal));
+        state.messages.push(message(Role::User, &noted));
         let mut limits = self.limits.clone();
         limits.max_steps = self.max_steps();
         let mut breaker = CircuitBreaker::new(&limits);
@@ -1050,13 +1054,7 @@ impl Harness {
             // compacted history. Once per step, never nested.
             window.continuation = continuation_start;
             if let Some(compaction) = self
-                .compact_if_needed(
-                    state,
-                    recall_note.as_deref(),
-                    summary,
-                    &mut breaker,
-                    &mut window,
-                )
+                .compact_if_needed(state, summary, &mut breaker, &mut window)
                 .await
             {
                 continuation_start = window.continuation;
@@ -1076,7 +1074,7 @@ impl Harness {
             let estimated;
             let step_budget;
             let mut completion = {
-                let system = self.system_message(recall_note.as_deref());
+                let system = self.system_message();
                 // Under `run --agent`, only what the specialty may call is offered.
                 let tools = self.request_tools();
                 let budget = self.context_budget(&system, &tools);

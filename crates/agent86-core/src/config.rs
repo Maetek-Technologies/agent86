@@ -777,6 +777,36 @@ pub struct ProviderConfig {
     /// request, since a request holds every file the agent read.
     #[serde(default)]
     pub store: bool,
+    /// `[providers.<name>] think` for an Ollama section (beyond Python, which sends
+    /// none): `false` turns a thinking model's reasoning off (much faster on a long
+    /// agentic run), `true` turns it on, and a level (`"low"`, `"high"`, `"max"`,
+    /// ...; `ollama show <model>` lists a model's own) sets how much it thinks.
+    /// Unset leaves it to the model. Sent as `/api/chat`'s `think`; dropped for the
+    /// session when a model says it does not think.
+    #[serde(default)]
+    pub think: Option<Think>,
+}
+
+/// How much an Ollama model thinks: on or off, or a level by name.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum Think {
+    On(bool),
+    Level(String),
+}
+
+impl Think {
+    /// The value of `/api/chat`'s `think`, or none for a blank level, which
+    /// leaves it to the model as an unset one does.
+    pub fn json(&self) -> Option<serde_json::Value> {
+        match self {
+            Think::On(on) => Some(serde_json::Value::Bool(*on)),
+            Think::Level(level) => {
+                let level = level.trim();
+                (!level.is_empty()).then(|| serde_json::Value::String(level.to_owned()))
+            }
+        }
+    }
 }
 
 impl Default for ProviderConfig {
@@ -795,6 +825,7 @@ impl Default for ProviderConfig {
             temperature: None,
             adapter: None,
             store: false,
+            think: None,
         }
     }
 }

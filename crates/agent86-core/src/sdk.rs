@@ -1583,14 +1583,19 @@ impl Conversation {
         &self.0.session_id
     }
 
-    /// Its messages, oldest first (the system prompt is not one of them).
+    /// Its messages, oldest first (the system prompt is not one of them). A user
+    /// message's text is what the user sent, without the time and recall note the
+    /// agent adds to each turn's message ([`Conversation::to_json`] keeps it).
     pub fn messages(&self) -> Vec<ConversationMessage> {
         self.0
             .messages
             .iter()
             .map(|message| ConversationMessage {
                 role: message.role,
-                text: message.content.clone(),
+                text: match message.role {
+                    Role::User => crate::prompt::without_turn_note(&message.content).to_owned(),
+                    _ => message.content.clone(),
+                },
                 tool_calls: message.tool_calls.clone(),
                 answers: message.tool_call_id.clone(),
             })

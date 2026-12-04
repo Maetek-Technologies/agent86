@@ -4,7 +4,7 @@
 #[path = "../crates/agent86-core/tests/support/mod.rs"]
 mod support;
 
-use agent86::config::{load_config, ConfigPaths, Overrides};
+use agent86::config::{load_config, ConfigPaths, Overrides, Think};
 use agent86::provider::ollama::{OllamaConfig, OllamaProvider};
 use agent86::provider::{provider_for_ref_with_store, Provider, ProviderError};
 use agent86::secrets::NoSecretStore;
@@ -24,6 +24,7 @@ fn config(base_url: &str) -> OllamaConfig {
         connect_timeout: Duration::from_secs(10),
         read_timeout: Duration::from_secs(300),
         max_retries: 2,
+        think: None,
     }
 }
 
@@ -329,6 +330,110 @@ async fn stalls_and_a_missing_server_name_the_setting_and_the_fix() {
         error.to_string(),
         format!("Cannot reach Ollama at {base_url}. Is it running? Start it with 'ollama serve'.")
     );
+}
+
+/// Beyond Python: the section's `think` is sent as `/api/chat`'s, as it is set.
+#[test]
+fn think_is_sent_as_the_section_sets_it() {
+    for (think, sent) in [
+        (Some(Think::Level("high".to_owned())), Some(json!("high"))),
+        (Some(Think::Level(" max ".to_owned())), Some(json!("max"))),
+        (Some(Think::On(false)), Some(json!(false))),
+        (Some(Think::On(true)), Some(json!(true))),
+        // Blank or unset: left to the model.
+        (Some(Think::Level("  ".to_owned())), None),
+        (None, None),
+    ] {
+        let mut config = config("http://127.0.0.1:1");
+        config.think = think.clone();
+        let payload = provider(config).payload(&request("hi"));
+        assert_eq!(payload.get("think"), sent.as_ref(), "{think:?}");
+    }
+}
+
+/// A model without the thinking capability refuses `think`; the request is sent
+/// again without it, and the provider (and its fresh copies) stop sending it.
+#[tokio::test]
+async fn a_model_that_does_not_think_is_asked_again_without_think_for_the_session() {
+    let server = MockServer::start(vec![
+        status(
+            400,
+            r#"{"error":"\"llama3.1:8b\" does not support thinking"}"#,
+        ),
+        Reply::Sse(fixture("ollama/text.ndjson")),
+        Reply::Sse(fixture("ollama/text.ndjson")),
+    ])
+    .await;
+    let mut config = config(&server.base_url);
+    config.max_retries = 0;
+    config.think = Some(Think::On(false));
+    let provider = provider(config);
+
+    let completion = provider.complete(request("hi")).await.unwrap();
+    assert_eq!(completion.text, "Hello, world");
+    let fresh = provider.fresh().unwrap();
+    assert!(fresh.complete(request("again")).await.is_ok());
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].body["think"], json!(false));
+    assert!(
+        requests[1].body.get("think").is_none(),
+        "{}",
+        requests[1].body
+    );
+    assert!(
+        requests[2].body.get("think").is_none(),
+        "{}",
+        requests[2].body
+    );
+}
+
+/// Any other 400 is still an error, and `think` is not what it blames.
+#[tokio::test]
+async fn another_bad_request_keeps_think_and_fails() {
+    let server = MockServer::start(vec![status(400, r#"{"error":"bad"}"#)]).await;
+    let mut config = config(&server.base_url);
+    config.think = Some(Think::Level("high".to_owned()));
+    let provider = provider(config);
+    let error = provider.complete(request("hi")).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        r#"Ollama returned HTTP 400: {"error":"bad"}"#
+    );
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(provider.payload(&request("hi"))["think"], json!("high"));
+}
+
+#[tokio::test]
+async fn a_sections_think_reaches_the_request() {
+    let server = MockServer::start(vec![Reply::Sse(fixture("ollama/text.ndjson"))]).await;
+    let dir = std::env::temp_dir().join(format!("agent86-ollama-think-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let user = dir.join("config.toml");
+    std::fs::write(
+        &user,
+        format!(
+            "[providers.ollama]\nbase_url = \"{}\"\nthink = \"low\"\n",
+            server.base_url
+        ),
+    )
+    .unwrap();
+    let paths = ConfigPaths {
+        user: Some(user),
+        project: dir.join("no-such-dir/config.toml"),
+        project_trust: agent86::config::ProjectTrust::Trusted,
+    };
+    let config = load_config(&paths, &Overrides::default()).unwrap();
+    assert_eq!(
+        config.providers["ollama"].think,
+        Some(Think::Level("low".to_owned()))
+    );
+    let reference = ModelRef::parse("ollama:qwen4").unwrap();
+    let provider = provider_for_ref_with_store(&reference, &config, &NoSecretStore).unwrap();
+    provider.complete(request("hi")).await.unwrap();
+    assert_eq!(server.requests()[0].body["think"], json!("low"));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

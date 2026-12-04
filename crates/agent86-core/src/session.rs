@@ -89,9 +89,11 @@ pub fn session_title(state: &AgentState) -> Option<String> {
         .iter()
         .filter(|message| message.role == Role::User)
     {
-        let typed = collapse(typed_prefix(&message.content));
+        // Beyond Python: the note agent86 adds to a turn's message is not a title.
+        let content = crate::prompt::without_turn_note(&message.content);
+        let typed = collapse(typed_prefix(content));
         let text = if typed.is_empty() {
-            collapse(&message.content)
+            collapse(content)
         } else {
             typed
         };

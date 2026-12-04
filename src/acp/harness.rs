@@ -973,6 +973,15 @@ impl HarnessBackend {
         self
     }
 
+    /// Never ask providers for their model lists, as `AGENT86_ACP_MODEL_LISTS=off`
+    /// does, for a test that runs the backend in its own process: resolving the
+    /// providers' keys reads the real keyring, which on macOS can stop the test at
+    /// a dialog asking whether the test binary may read a stored key.
+    pub fn without_model_lists(mut self) -> Self {
+        self.lists_started = true;
+        self
+    }
+
     /// The record of each session's directory (see [`crate::session_dirs`]).
     fn session_dirs(&self) -> Option<SessionDirs> {
         self.home.as_deref().map(SessionDirs::under_home)
@@ -2301,9 +2310,9 @@ fn replay(state: &AgentState, secrets: &crate::vault::SecretVault, cards: &Cards
     let mut updates = Vec::new();
     for message in &state.messages {
         match message.role {
-            Role::User if !message.content.is_empty() => {
-                updates.push(Update::User(message.content.clone()))
-            }
+            Role::User if !message.content.is_empty() => updates.push(Update::User(
+                crate::prompt::without_turn_note(&message.content).to_owned(),
+            )),
             Role::Assistant => {
                 if !message.content.is_empty() {
                     updates.push(Update::Message(message.content.clone()));

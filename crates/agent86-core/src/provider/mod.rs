@@ -242,6 +242,7 @@ fn build_provider(
                 connect_timeout: seconds("connect_timeout_s", section.connect_timeout_s)?,
                 read_timeout: seconds("read_timeout_s", section.read_timeout_s)?,
                 max_retries: section.max_retries,
+                think: section.think.clone(),
             },
         )?
         .with_temperature(temperature);

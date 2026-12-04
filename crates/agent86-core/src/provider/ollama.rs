@@ -9,6 +9,7 @@ use super::openai::error_chain;
 use super::reasoning::{ReasoningFilter, REASONING_LOOP};
 use super::retry::{is_retryable_status, parse_retry_after, RetryPolicy};
 use super::{DeltaStream, Provider, ProviderError};
+use crate::config::Think;
 use crate::secrets::redact;
 use crate::types::{
     Completion, CompletionDelta, CompletionRequest, Message, Role, StopReason, ToolCall, ToolSpec,
@@ -16,6 +17,8 @@ use crate::types::{
 };
 use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub const DEFAULT_BASE_URL: &str = "http://localhost:11434";
@@ -33,6 +36,8 @@ pub struct OllamaConfig {
     /// The maximum gap between received lines, not a total-request deadline.
     pub read_timeout: Duration,
     pub max_retries: u32,
+    /// The section's `think` (beyond Python): sent as `/api/chat`'s `think`.
+    pub think: Option<Think>,
 }
 
 #[derive(Debug)]
@@ -43,7 +48,15 @@ pub struct OllamaProvider {
     client: reqwest::Client,
     /// The section's `temperature` (beyond Python).
     temperature: Option<f32>,
+    /// Set once the model has refused `think` (it does not think), so the setting
+    /// is left out for the rest of the session; shared with [`Provider::fresh`]'s
+    /// copies.
+    think_refused: Arc<AtomicBool>,
 }
+
+/// How Ollama answers `think` sent to a model without the thinking capability
+/// (HTTP 400, `"<model>" does not support thinking`).
+const THINK_REFUSED: &str = "does not support thinking";
 
 /// Map an Ollama `done_reason` onto the shared [`StopReason`] vocabulary.
 ///
@@ -101,6 +114,7 @@ impl OllamaProvider {
             config,
             client,
             temperature: None,
+            think_refused: Arc::default(),
         })
     }
 
@@ -148,6 +162,11 @@ impl OllamaProvider {
         });
         if !request.tools.is_empty() {
             payload["tools"] = to_tools(&request.tools);
+        }
+        if !self.think_refused.load(Ordering::Relaxed) {
+            if let Some(think) = self.config.think.as_ref().and_then(Think::json) {
+                payload["think"] = think;
+            }
         }
         payload
     }
@@ -226,6 +245,7 @@ impl Provider for OllamaProvider {
                     detail: error_chain(&error),
                 })?,
             temperature: self.temperature,
+            think_refused: Arc::clone(&self.think_refused),
         }))
     }
 
@@ -427,6 +447,17 @@ impl StreamState<'_> {
                 .and_then(|value| value.to_str().ok())
                 .and_then(parse_retry_after);
             let body = response.text().await.unwrap_or_default();
+            // Beyond Python: a model that does not think refuses the section's
+            // `think`; asked again without it, and never sent it again this session,
+            // so one section can serve thinking and plain models alike.
+            if status == 400 && body.contains(THINK_REFUSED) {
+                if let Some(object) = self.payload.as_object_mut() {
+                    if object.remove("think").is_some() {
+                        provider.think_refused.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                }
+            }
             if is_retryable_status(status) {
                 if let Some(delay) = self.policy.next_delay(false, retry_after) {
                     tokio::time::sleep(delay).await;

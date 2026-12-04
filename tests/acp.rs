@@ -10,6 +10,7 @@ use agent86::acp::{
     QUESTIONS_ASK_METHOD, QUESTIONS_CAPABILITY, SECRETS_CAPABILITY, SECRET_FORGET_METHOD,
     SECRET_LIST_METHOD, SECRET_REQUEST_METHOD, SECRET_SET_METHOD, STATE_CAPABILITY, STATE_METHOD,
 };
+use agent86::prompt::without_turn_note;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -634,11 +635,12 @@ async fn a_prompt_streams_the_models_text_and_ends_the_turn() {
 
     assert_eq!(exchange.text_of("agent_message_chunk"), "Hello, world");
     assert_eq!(exchange.response["result"]["stopReason"], "end_turn");
-    // The model saw the prompt as the user's message.
+    // The model saw the prompt as the user's message, with the turn's note.
     let sent = &server.requests()[0];
+    assert_eq!(sent.body["messages"][1]["role"], "user");
     assert_eq!(
-        sent.body["messages"][1],
-        json!({"role": "user", "content": "Say hello"})
+        without_turn_note(sent.body["messages"][1]["content"].as_str().unwrap()),
+        "Say hello"
     );
 
     // It is an ordinary agent86 session, saved in the shared memory database.
@@ -1447,7 +1449,10 @@ async fn any_other_client_gets_the_questions_as_text_and_the_turn_ends() {
         .unwrap()
         .contains("shown to the user as text"));
     assert_eq!(messages[messages.len() - 2]["content"], shown.as_str());
-    assert_eq!(messages[messages.len() - 1]["content"], "1 b, 2 three");
+    assert_eq!(
+        without_turn_note(messages[messages.len() - 1]["content"].as_str().unwrap()),
+        "1 b, 2 three"
+    );
 }
 
 #[tokio::test]
@@ -2657,7 +2662,10 @@ async fn skills_are_offered_as_commands_and_run_as_turns() {
         "{sent}"
     );
     assert!(sent.contains("Write notes in the past tense."), "{sent}");
-    assert!(sent.ends_with("\n\nRequest: for 1.0.16"), "{sent}");
+    assert!(
+        without_turn_note(&sent).ends_with("\n\nRequest: for 1.0.16"),
+        "{sent}"
+    );
 }
 
 /// `/cost` prices the session's usage under the ref the user wrote. The mock is an
@@ -2763,7 +2771,7 @@ async fn compacting_session(name: &str, capabilities: Value) -> Exchange {
     ])
     .await;
     let workspace =
-        Workspace::with_config(name, Some(&server), "[limits]\nmax_context_tokens = 260\n");
+        Workspace::with_config(name, Some(&server), "[limits]\nmax_context_tokens = 520\n");
     tokio::task::spawn_blocking({
         let project = workspace.project();
         let mut client = workspace.connect();

@@ -150,7 +150,8 @@ async fn editor_sessions_load_what_was_remembered_for_the_project_and_can_forget
         move || {
             let mut backend = HarnessBackend::with_secret_store(config, Some(store))
                 .unwrap()
-                .with_home(Some(home));
+                .with_home(Some(home))
+                .without_model_lists();
             let session = backend.new_session(&project, Vec::new()).unwrap();
             let listing = backend.run_command(&session, "/secret").unwrap();
             // Something typed after the command is neither stored nor repeated.
@@ -230,7 +231,10 @@ async fn without_a_keyring_there_is_nothing_to_load_and_the_command_says_how() {
     .unwrap();
     let home = dirs.root.join("home");
     let listing = tokio::task::spawn_blocking(move || {
-        let mut backend = HarnessBackend::new(config).unwrap().with_home(Some(home));
+        let mut backend = HarnessBackend::new(config)
+            .unwrap()
+            .with_home(Some(home))
+            .without_model_lists();
         let session = backend.new_session(&project, Vec::new()).unwrap();
         backend.run_command(&session, "/secret").unwrap()
     })
@@ -323,7 +327,8 @@ async fn an_expanded_secret_comes_back_to_the_editor_as_its_placeholder_in_every
         move || {
             let mut backend = HarnessBackend::with_secret_store(config, Some(store))
                 .unwrap()
-                .with_home(Some(home));
+                .with_home(Some(home))
+                .without_model_lists();
             let session = backend.new_session(&project, Vec::new()).unwrap();
             let sink: Arc<dyn TurnSink> = sink;
             backend
@@ -478,7 +483,8 @@ async fn a_client_sets_lists_and_forgets_secrets_and_the_model_sees_only_names()
         move || {
             let mut backend = HarnessBackend::with_secret_store(config, Some(store))
                 .unwrap()
-                .with_home(Some(home));
+                .with_home(Some(home))
+                .without_model_lists();
             let session = backend.new_session(&project, Vec::new()).unwrap();
             let remembered = backend
                 .secrets(&session, set("API_TOKEN", VALUE, true))
@@ -580,7 +586,10 @@ async fn without_a_keyring_a_secret_to_remember_is_kept_for_the_session_and_says
     let config = mock_config(&dirs, &server.base_url);
     let home = dirs.root.join("home");
     let (reply, listed) = tokio::task::spawn_blocking(move || {
-        let mut backend = HarnessBackend::new(config).unwrap().with_home(Some(home));
+        let mut backend = HarnessBackend::new(config)
+            .unwrap()
+            .with_home(Some(home))
+            .without_model_lists();
         let session = backend.new_session(&project, Vec::new()).unwrap();
         let reply = backend
             .secrets(&session, set("API_TOKEN", VALUE, true))
@@ -652,7 +661,8 @@ async fn request_secret_is_answered_by_a_client_with_its_own_masked_entry() {
         move || {
             let mut backend = HarnessBackend::with_secret_store(config, Some(store))
                 .unwrap()
-                .with_home(Some(home));
+                .with_home(Some(home))
+                .without_model_lists();
             backend.client_capabilities(ClientCapabilities {
                 secrets: true,
                 ..ClientCapabilities::default()
@@ -729,7 +739,10 @@ async fn a_reason_holding_a_known_value_reaches_the_client_as_its_placeholder() 
     tokio::task::spawn_blocking({
         let sink = Arc::clone(&sink);
         move || {
-            let mut backend = HarnessBackend::new(config).unwrap().with_home(Some(home));
+            let mut backend = HarnessBackend::new(config)
+                .unwrap()
+                .with_home(Some(home))
+                .without_model_lists();
             backend.client_capabilities(ClientCapabilities {
                 secrets: true,
                 ..ClientCapabilities::default()
@@ -758,7 +771,10 @@ async fn request_secret_is_not_offered_to_a_client_without_its_own_entry() {
     let config = mock_config(&dirs, &server.base_url);
     let home = dirs.root.join("home");
     tokio::task::spawn_blocking(move || {
-        let mut backend = HarnessBackend::new(config).unwrap().with_home(Some(home));
+        let mut backend = HarnessBackend::new(config)
+            .unwrap()
+            .with_home(Some(home))
+            .without_model_lists();
         backend.client_capabilities(ClientCapabilities {
             state: true,
             ..ClientCapabilities::default()

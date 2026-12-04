@@ -50,6 +50,11 @@ pub const THINKING_LIVE_ROWS: usize = 8;
 /// How long the "press Ctrl+C again" offer stays open.
 pub const EXIT_WINDOW: Duration = Duration::from_secs(2);
 
+/// Said once (until reasoning is set to full again) when a turn ends with
+/// reasoning shown in full and none received. Beyond Python.
+pub const NO_REASONING_NOTE: &str =
+    "(no reasoning this turn: the model sent none, as many do on an easy step)";
+
 /// The summary line for reasoning that is not shown in full:
 /// `∴ thought for 12s · 2.1k chars`.
 pub fn thought_summary(elapsed: Duration, chars: usize) -> String {
@@ -318,6 +323,11 @@ pub struct App {
     thinking_started: bool,
     /// How much reasoning is shown (`[ui] thinking`, then Ctrl+T and `/thinking`).
     thinking_level: DisplayLevel,
+    /// The running turn has received reasoning.
+    turn_reasoned: bool,
+    /// Whether a turn without reasoning has been pointed out since reasoning was
+    /// last set to show in full (`NO_REASONING_NOTE`).
+    no_reasoning_said: bool,
     /// How much of each tool call is shown (`[ui] tool_use`, then `/toolview`).
     tool_level: DisplayLevel,
     /// Reasoning received while it is not shown in full, kept for the transcript
@@ -382,6 +392,8 @@ impl App {
             thinking: String::new(),
             thinking_started: false,
             thinking_level: DisplayLevel::Summary,
+            turn_reasoned: false,
+            no_reasoning_said: false,
             tool_level: DisplayLevel::Summary,
             think_held: String::new(),
             think_since: None,
@@ -503,7 +515,7 @@ impl App {
             .collect();
         for message in messages {
             match message.role {
-                Role::User => self.echo_user(&message.content),
+                Role::User => self.echo_user(crate::prompt::without_turn_note(&message.content)),
                 Role::Assistant => {
                     if !message.content.trim().is_empty() {
                         self.stream = sanitize(&message.content);
@@ -585,6 +597,7 @@ impl App {
         if level == DisplayLevel::Full {
             // What was held streams again, as if it had just arrived.
             self.thinking_level = level;
+            self.no_reasoning_said = false;
             self.think_since = None;
             let held = std::mem::take(&mut self.think_held);
             self.take_thinking(&held);
@@ -675,6 +688,7 @@ impl App {
         self.thinking_started = false;
         self.think_held.clear();
         self.think_since = None;
+        self.turn_reasoned = false;
         self.reply_started = false;
         self.tools.clear();
         self.menu = None;
@@ -706,6 +720,7 @@ impl App {
                 if !self.stream.is_empty() || self.reply_started {
                     self.finish_reply();
                 }
+                self.turn_reasoned |= !text.trim().is_empty();
                 self.take_thinking(&sanitize(&text));
                 self.status.phase = "thinking".into();
             }
@@ -790,6 +805,7 @@ impl App {
                 self.secret = Some((KeyEntry::secret(&request), reply));
             }
             UiEvent::Finished(error) => {
+                let failed = error.is_some();
                 self.finish_reply();
                 // Announced but never observed (a cancel mid-batch): shown, not dropped.
                 for (_, tool) in std::mem::take(&mut self.tools) {
@@ -820,6 +836,16 @@ impl App {
                     focus.confirm_url = None;
                 }
                 self.surface_focus = None;
+                // Beyond Python: reasoning shown in full that never came is said
+                // once, so an empty view is not taken for a display fault. Many
+                // models skip thinking on an easy step, and some send none.
+                if !failed
+                    && self.thinking_level == DisplayLevel::Full
+                    && !self.turn_reasoned
+                    && !std::mem::replace(&mut self.no_reasoning_said, true)
+                {
+                    self.note(Style::Dim, NO_REASONING_NOTE);
+                }
                 let quit = self
                     .running
                     .take()
@@ -2558,6 +2584,44 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_without_reasoning_says_so_once_while_reasoning_is_shown_in_full() {
+        let turn = |app: &mut App, thinking: Option<&str>| {
+            app.start_turn();
+            if let Some(thinking) = thinking {
+                app.on_turn_event(UiEvent::Thinking(thinking.into()));
+            }
+            app.on_turn_event(UiEvent::Text("Done.".into()));
+            app.on_turn_event(UiEvent::Finished(None));
+            assert_eq!(app.take_request(), Some(Request::TurnDone));
+            committed_text(app).join("\n")
+        };
+        let mut app = app();
+        // Not shown in full: nothing is said.
+        assert!(!turn(&mut app, None).contains(NO_REASONING_NOTE));
+        app.set_thinking_level(DisplayLevel::Full);
+        // A turn that reasoned says nothing either.
+        assert!(!turn(&mut app, Some("Hmm.")).contains(NO_REASONING_NOTE));
+        // The first turn without: said once, and not again.
+        assert!(turn(&mut app, None).contains(NO_REASONING_NOTE));
+        assert!(!turn(&mut app, None).contains(NO_REASONING_NOTE));
+        // Choosing full again asks for it again.
+        app.set_thinking_level(DisplayLevel::Summary);
+        app.set_thinking_level(DisplayLevel::Full);
+        assert!(turn(&mut app, None).contains(NO_REASONING_NOTE));
+        // A failed turn is about its error, not its reasoning.
+        app.set_thinking_level(DisplayLevel::Summary);
+        app.set_thinking_level(DisplayLevel::Full);
+        app.start_turn();
+        app.on_turn_event(UiEvent::Finished(Some((
+            "ProviderError".into(),
+            "down".into(),
+        ))));
+        assert!(!committed_text(&mut app)
+            .join("\n")
+            .contains(NO_REASONING_NOTE));
+    }
+
+    #[test]
     fn reasoning_is_dimmed_and_committed_before_the_reply() {
         let mut app = app();
         app.set_thinking_level(DisplayLevel::Full);
@@ -3568,7 +3632,8 @@ mod tests {
     fn a_resumed_conversation_is_replayed_as_entries() {
         let messages: Vec<Message> = serde_json::from_value(serde_json::json!([
             {"role": "system", "content": "you are agent86"},
-            {"role": "user", "content": "list the files"},
+            // The turn's note is agent86's, not the user's words: never shown.
+            {"role": "user", "content": crate::prompt::with_turn_note("list the files", "now")},
             {"role": "assistant", "content": "Looking.", "tool_calls": [
                 {"id": "c1", "name": "list_dir", "arguments": {"path": "."}},
                 {"id": "c2", "name": "read_file", "arguments": {}}
