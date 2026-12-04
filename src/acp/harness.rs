@@ -1416,6 +1416,39 @@ const SKILL_COMMAND: (&str, &str, Option<&str>) = (
     Some("skill name, then the task (optional)"),
 );
 
+/// `/continue` (beyond Python; checkpointing tier 2), advertised with [`COMMANDS`]
+/// but run as a turn by `prompt`, like [`SKILL_COMMAND`]: the continued turn's
+/// approvals must reach the editor and `session/cancel` must be read. Only a
+/// refusal is answered there.
+const CONTINUE_COMMAND: (&str, &str, Option<&str>) = (
+    "continue",
+    "Continue the last turn from where it stopped",
+    None,
+);
+
+/// Why `/continue` cannot run on this session's state, or `None` when it can: it
+/// takes no message, the turn must be continuable, and an editor session has no
+/// way to raise a spent step budget mid-turn.
+fn continue_refusal(harness: &Harness, state: &AgentState, arg: &str) -> Option<String> {
+    if !arg.is_empty() {
+        return Some(
+            "/continue takes no message; send one on its own to start a new turn".to_owned(),
+        );
+    }
+    let continuation = match harness.continuable(state) {
+        Ok(continuation) => continuation,
+        Err(refusal) => return Some(refusal.to_string()),
+    };
+    let budget = harness.max_steps();
+    (continuation.steps() >= budget && harness.session_limits.prompt.is_none()).then(|| {
+        format!(
+            "the turn has already taken {} steps, its whole budget of {budget}; \
+             a larger [limits] max_steps allows more",
+            continuation.steps()
+        )
+    })
+}
+
 /// `/agent`, advertised with [`COMMANDS`] but run as a turn by `prompt`, like
 /// [`SKILL_COMMAND`]: a specialty's approvals must reach the editor and
 /// `session/cancel` must be read while it runs. Only a refusal is answered there.
@@ -1827,7 +1860,7 @@ impl Backend for HarnessBackend {
     fn commands(&self, session_id: &str) -> Vec<CommandInfo> {
         let mut commands: Vec<CommandInfo> = COMMANDS
             .iter()
-            .chain([&SKILL_COMMAND, &AGENT_COMMAND])
+            .chain([&SKILL_COMMAND, &AGENT_COMMAND, &CONTINUE_COMMAND])
             .map(|(name, description, hint)| CommandInfo {
                 name: (*name).to_owned(),
                 description: (*description).to_owned(),
@@ -1875,6 +1908,11 @@ impl Backend for HarnessBackend {
             let session = self.sessions.get(session_id)?;
             return crate::repl::parse_agent_command(&session.harness.context.specialties, arg)
                 .err();
+        }
+        if name == CONTINUE_COMMAND.0 {
+            // A turn to continue goes on to `prompt` too.
+            let session = self.sessions.get(session_id)?;
+            return continue_refusal(&session.harness, &session.state, arg);
         }
         if !COMMANDS.iter().any(|(known, _, _)| *known == name) {
             return None;
@@ -2172,21 +2210,27 @@ impl Backend for HarnessBackend {
             .and_then(|rest| {
                 crate::repl::parse_agent_command(&harness.context.specialties, rest).ok()
             });
-        let result =
-            match (
-                agent,
-                crate::repl::skill_invocation(&harness.context.skills, text),
-            ) {
-                (Some((name, task, with_context)), _) => self.runtime.block_on(
-                    harness.run_agent_turn(state, &name, &task, text, with_context, on_event),
-                ),
-                (None, Some((skill, task))) => self
-                    .runtime
-                    .block_on(harness.run_skill_turn(state, &skill, task, text, on_event)),
-                (None, None) => self
-                    .runtime
-                    .block_on(harness.run_turn_events(state, text, text, on_event)),
-            };
+        // Beyond Python: `/continue` goes on with the unfinished last turn
+        // (checkpointing tier 2); `run_command` has answered anything it refuses.
+        let continuation = (text.trim() == "/continue")
+            .then(|| harness.continuable(state).ok())
+            .flatten();
+        let skill = crate::repl::skill_invocation(&harness.context.skills, text);
+        let result = match (continuation, agent, skill) {
+            (Some(continuation), _, _) => {
+                self.runtime
+                    .block_on(harness.continue_turn(state, &continuation, on_event))
+            }
+            (None, Some((name, task, with_context)), _) => self.runtime.block_on(
+                harness.run_agent_turn(state, &name, &task, text, with_context, on_event),
+            ),
+            (None, None, Some((skill, task))) => self
+                .runtime
+                .block_on(harness.run_skill_turn(state, &skill, task, text, on_event)),
+            (None, None, None) => self
+                .runtime
+                .block_on(harness.run_turn_events(state, text, text, on_event)),
+        };
         presenter.end_thought(sink.as_ref());
         // The session's settled totals, sub-agents' spend and `/agent` turns included.
         if let Some(last) = state.steps.last() {

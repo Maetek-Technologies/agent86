@@ -17,12 +17,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 /// How a command asked a turn to run (beyond Python): plainly, with a skill the
-/// user chose, or as a specialist sub-agent the user named with `/agent`.
+/// user chose, as a specialist sub-agent the user named with `/agent`, or by
+/// continuing the unfinished last turn (`/continue`; checkpointing tier 2).
 #[derive(Debug, Clone)]
 pub enum TurnKind {
     Plain,
     Skill(Arc<crate::skills::Skill>),
     Agent { name: String, with_context: bool },
+    Continue(Box<crate::agent::Continuation>),
 }
 
 fn message(role: Role, content: &str) -> Message {
@@ -50,7 +52,8 @@ fn synthetic_call(name: &str, task: &str, n: u64) -> ToolCall {
 
 impl Harness {
     /// Run a turn of `kind`: [`Harness::run_turn_events`], [`Harness::run_skill_turn`],
-    /// or [`Harness::run_agent_turn`]. Every surface goes through here.
+    /// [`Harness::run_agent_turn`], or [`Harness::continue_turn`] (which takes no
+    /// prompt). Every surface goes through here.
     pub async fn run_kind(
         &self,
         state: &mut AgentState,
@@ -71,6 +74,9 @@ impl Harness {
             TurnKind::Agent { name, with_context } => {
                 self.run_agent_turn(state, name, prompt, display_text, *with_context, on_event)
                     .await
+            }
+            TurnKind::Continue(continuation) => {
+                self.continue_turn(state, continuation, on_event).await
             }
         }
     }
@@ -95,6 +101,9 @@ impl Harness {
     ) -> Result<String, HarnessError> {
         self.cancel.clear();
         self.context.clear_skill();
+        // Its messages follow whatever turn was left open, which can no longer be
+        // continued (beyond Python; `docs/checkpointing.md`, tier 2).
+        state.open_turn = None;
         let started = Instant::now();
         let mut output = String::new();
         let mut emit = |event: TurnEvent<'_>| {
@@ -327,6 +336,7 @@ impl Harness {
             Self::specialty_persona(specialty),
             preloaded,
             specialty.temperature,
+            specialty.name.clone(),
         )));
     }
 

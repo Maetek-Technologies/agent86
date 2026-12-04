@@ -35,6 +35,42 @@ pub struct AgentState {
     /// The turn that just finished; `None` before the first turn.
     #[serde(default)]
     pub last_turn: Option<TurnSummary>,
+    /// The turn left unfinished (beyond Python; checkpointing tier 2,
+    /// `docs/checkpointing.md`): set while a turn runs and kept when it fails, is
+    /// cancelled, or the process dies, so `run --continue` can go on from its last
+    /// step; cleared when a turn finishes. Python's model ignores the key and drops
+    /// it on save, which is right: a turn Python added leaves nothing to continue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_turn: Option<OpenTurn>,
+}
+
+/// Where an unfinished turn stands, enough to continue it without resetting its
+/// budget (beyond Python; `docs/checkpointing.md`, tier 2).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct OpenTurn {
+    /// Where the turn's own user message is in `messages`.
+    pub goal: usize,
+    /// The turn's message as the user sent it, once a compaction inside the turn
+    /// has folded it into a progress summary; until then it is `messages[goal]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal_text: Option<String>,
+    /// How many messages the history held when this was last brought up to date,
+    /// so a history changed since (another turn, a compaction) is not continued.
+    pub messages: usize,
+    /// The circuit breaker's counts, carried over so stopping and continuing
+    /// never gets around a budget.
+    pub steps: u32,
+    #[serde(serialize_with = "crate::pyjson::python_float")]
+    pub cost_usd: f64,
+    pub consecutive_errors: u32,
+    /// The skill active when it stopped (run by the user or by `use_skill`),
+    /// whose `allowed-tools` must still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
+    /// The specialist sub-agent the run became (`run --agent`), whose scope must
+    /// still apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
 }
 
 fn initial_phase() -> AgentPhase {
@@ -51,6 +87,7 @@ impl AgentState {
             steps: Vec::new(),
             usage: Usage::default(),
             last_turn: None,
+            open_turn: None,
         }
     }
 

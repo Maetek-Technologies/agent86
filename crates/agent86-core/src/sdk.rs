@@ -198,6 +198,11 @@ pub enum RunError {
     #[cfg(feature = "agent86ui")]
     #[error("the UI action was refused: {0}")]
     UiAction(String),
+    /// [`Agent::continue_turn`] found nothing it may continue: the last turn
+    /// finished, the conversation changed since it stopped, or the skill it ran
+    /// under is gone. The message says which; nothing was sent to the model.
+    #[error("{0}")]
+    NotContinuable(String),
 }
 
 /// Decides a side-effecting call: given the tool's name and what the call would
@@ -1373,7 +1378,7 @@ impl Agent {
     pub async fn run_with_events(
         &mut self,
         turn: impl Into<Turn>,
-        mut on_event: impl FnMut(TurnEvent<'_>),
+        on_event: impl FnMut(TurnEvent<'_>),
     ) -> Result<RunResult, RunError> {
         let (kind, prompt, display) = match turn.into() {
             Turn::Goal(goal) => (TurnKind::Plain, goal.clone(), goal),
@@ -1402,13 +1407,58 @@ impl Agent {
                 (TurnKind::Agent { name, with_context }, task, display)
             }
         };
+        self.run_kind(kind, &prompt, &display, on_event).await
+    }
+
+    /// Whether [`Agent::continue_turn`] can continue the conversation's last turn:
+    /// it stopped before it finished (a provider failure, a tripped limit, a
+    /// cancel, or a process that ended mid-turn, for a conversation saved with
+    /// [`Conversation::to_json`] or in [`Memory`]), nothing was added since, and the
+    /// skill it ran under is still there.
+    pub fn can_continue(&self) -> bool {
+        self.harness.continuable(&self.conversation.0).is_ok()
+    }
+
+    /// Continue the conversation's unfinished last turn from its last step, with
+    /// no new message. The turn's step count, cost, and tool-error streak carry
+    /// over, so a limit it tripped trips again unless it was raised (with
+    /// [`AgentBuilder::on_limit`], or a larger budget when the agent is built
+    /// again). Every side-effecting call goes through the approval gate again,
+    /// and the model is told that time has passed, so it checks before relying on
+    /// what it saw. [`RunError::NotContinuable`] says why when there is nothing to
+    /// continue, without calling the model.
+    pub async fn continue_turn(&mut self) -> Result<RunResult, RunError> {
+        self.continue_turn_with_events(|_| {}).await
+    }
+
+    /// [`Agent::continue_turn`], reporting each [`TurnEvent`] as it happens.
+    pub async fn continue_turn_with_events(
+        &mut self,
+        on_event: impl FnMut(TurnEvent<'_>),
+    ) -> Result<RunResult, RunError> {
+        let continuation = self
+            .harness
+            .continuable(&self.conversation.0)
+            .map_err(|refusal| RunError::NotContinuable(refusal.0))?;
+        self.run_kind(TurnKind::Continue(Box::new(continuation)), "", "", on_event)
+            .await
+    }
+
+    /// Run a turn of `kind` and save the conversation, whatever came of it.
+    async fn run_kind(
+        &mut self,
+        kind: TurnKind,
+        prompt: &str,
+        display: &str,
+        mut on_event: impl FnMut(TurnEvent<'_>),
+    ) -> Result<RunResult, RunError> {
         let output = self
             .harness
             .run_kind(
                 &mut self.conversation.0,
                 &kind,
-                &prompt,
-                &display,
+                prompt,
+                display,
                 &mut on_event,
             )
             .await;

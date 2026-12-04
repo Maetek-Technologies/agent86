@@ -2519,10 +2519,10 @@ async fn the_commands_are_advertised_and_run_without_the_model() {
         names,
         [
             "mode", "model", "thinking", "toolview", "resume", "secret", "rename", "cost", "tools",
-            "skills", "agents", "skill", "agent"
+            "skills", "agents", "skill", "agent", "continue"
         ]
     );
-    assert_eq!(hints.len(), 13);
+    assert_eq!(hints.len(), 14);
     assert_eq!(hints[0].as_deref(), Some("ask, auto, or deny"));
     assert_eq!(hints[1].as_deref(), Some("provider:model"));
     assert_eq!(hints[2].as_deref(), Some("full, summary, or hidden"));
@@ -2540,6 +2540,7 @@ async fn the_commands_are_advertised_and_run_without_the_model() {
         hints[12].as_deref(),
         Some("[--with-context] name, then the task")
     );
+    assert_eq!(hints[13], None);
     for exchange in [&mode, &bad, &cost, &tools, &model_help, &bad_model] {
         assert_eq!(exchange.response["result"]["stopReason"], "end_turn");
         // The answer, then the settings as they now stand (a command may change one).
@@ -3914,4 +3915,80 @@ async fn a_delegation_is_one_card_with_its_sub_agents_log_and_ids_stay_unique() 
     assert_eq!(call["toolCallId"], "call_1#1");
     let done = &second.updates[1]["params"]["update"];
     assert_eq!(done["toolCallId"], "call_1#1");
+}
+
+/// Beyond Python (checkpointing tier 2): `/continue` is offered, and after a turn
+/// the provider failed it goes on from the last step through the prompt path, with
+/// no new user message. A refusal (nothing to continue, a message with it) is
+/// answered without the model.
+#[tokio::test]
+async fn continue_goes_on_with_a_failed_turn_through_the_prompt_path() {
+    let server = MockServer::start(vec![
+        sse_tool_calls(&[("a", "list_dir", "{}")]),
+        Reply::Status {
+            status: 400,
+            headers: Vec::new(),
+            body: "{\"error\": \"bad request\"}".to_owned(),
+        },
+        sse_text("Looked around.", "stop"),
+    ])
+    .await;
+    let workspace = Workspace::new("continue-command", Some(&server));
+    let (commands, before, failed, with_message, continued, after) = tokio::task::spawn_blocking({
+        let project = workspace.project();
+        let mut client = workspace.connect();
+        move || {
+            client.initialize();
+            let session = client.new_session(&project);
+            let before = client.prompt(&session, "/continue");
+            let commands = client.commands.clone();
+            let failed = client.prompt(&session, "Look around");
+            let with_message = client.prompt(&session, "/continue more");
+            let continued = client.prompt(&session, "/continue");
+            let after = client.prompt(&session, "/continue");
+            client.finish();
+            (commands, before, failed, with_message, continued, after)
+        }
+    })
+    .await
+    .unwrap();
+
+    let offered = commands
+        .iter()
+        .find(|command| command["name"] == "continue")
+        .expect("/continue is offered");
+    assert_eq!(
+        offered["description"],
+        "Continue the last turn from where it stopped"
+    );
+    let nothing = "there is no unfinished turn to continue: the session's last turn finished";
+    assert_eq!(before.text_of("agent_message_chunk"), nothing);
+    assert!(
+        failed.response.get("error").is_some(),
+        "{:?}",
+        failed.response
+    );
+    assert_eq!(
+        with_message.text_of("agent_message_chunk"),
+        "/continue takes no message; send one on its own to start a new turn"
+    );
+    assert_eq!(continued.response["result"]["stopReason"], "end_turn");
+    let text = continued.text_of("agent_message_chunk");
+    assert!(text.contains("Looked around."), "{text}");
+    assert_eq!(after.text_of("agent_message_chunk"), nothing);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    let messages = requests[2].body["messages"].as_array().unwrap();
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["system", "user", "assistant", "tool"]);
+    let goal = messages[1]["content"].as_str().unwrap();
+    assert!(goal.contains(agent86::agent::CONTINUED_NOTE), "{goal}");
+    assert_eq!(
+        agent86::prompt::without_turn_note(agent86::prompt::without_turn_note(goal)),
+        "Look around"
+    );
 }

@@ -317,6 +317,9 @@ pub enum DirectedTurn {
         task: String,
         with_context: bool,
     },
+    /// Continue the session's unfinished last turn (`/continue`,
+    /// [`Harness::continue_turn`]; checkpointing tier 2).
+    Continue(Box<crate::agent::Continuation>),
 }
 
 impl CommandResult {
@@ -369,7 +372,7 @@ pub struct CommandEntry {
 }
 
 /// Python's registry, in its order.
-pub const COMMANDS: [CommandEntry; 24] = [
+pub const COMMANDS: [CommandEntry; 25] = [
     CommandEntry {
         name: "/help",
         usage: "/help",
@@ -529,6 +532,14 @@ pub const COMMANDS: [CommandEntry; 24] = [
         description: "Resume a saved session",
         needs_choice: Some(Choice::Resume),
         handler: |repl, arg| repl.resume(arg),
+    },
+    // Beyond Python: checkpointing tier 2 (docs/checkpointing.md).
+    CommandEntry {
+        name: "/continue",
+        usage: "/continue",
+        description: "Continue the last turn from where it stopped",
+        needs_choice: None,
+        handler: |repl, arg| repl.continue_command(arg),
     },
     // Beyond Python, which names a session once, from its first message.
     CommandEntry {
@@ -1449,6 +1460,31 @@ impl Repl {
         })
     }
 
+    /// `/continue`: the session's unfinished last turn goes on from its last step,
+    /// as a turn (where turns run, so its approvals can be answered). Anything that
+    /// cannot be continued is answered here, with no model call, and so is a turn
+    /// whose steps fill the budget when no surface will offer to raise it.
+    fn continue_command(&self, arg: &str) -> CommandResult {
+        if !arg.is_empty() {
+            return CommandResult::message(
+                "/continue takes no message; send one on its own to start a new turn",
+            );
+        }
+        let continuation = match self.harness.continuable(&self.state) {
+            Ok(continuation) => continuation,
+            Err(refusal) => return CommandResult::message(refusal.to_string()),
+        };
+        let budget = self.harness.max_steps();
+        if continuation.steps() >= budget && self.harness.session_limits.prompt.is_none() {
+            return CommandResult::message(format!(
+                "the turn has already taken {} steps, its whole budget of {budget}; \
+                 /limits steps <n> allows more",
+                continuation.steps()
+            ));
+        }
+        CommandResult::directed(DirectedTurn::Continue(Box::new(continuation)))
+    }
+
     /// `/agent [--with-context] <name> <task>`: a known specialty runs as a turn
     /// (where turns run, so its approvals can be answered); anything else is
     /// answered here, with no model call.
@@ -1492,6 +1528,9 @@ impl Repl {
                 },
                 task.as_str(),
             ),
+            Some(DirectedTurn::Continue(continuation)) => {
+                (TurnKind::Continue(continuation.clone()), "")
+            }
             None => (TurnKind::Plain, line),
         }
     }

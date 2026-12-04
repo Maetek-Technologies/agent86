@@ -96,6 +96,10 @@ agent86UI ([ADR 0005](0005-agent86ui-a2ui.md)) was moved ahead of the 1.1.x patc
 - **The bindings bind agent86UI from their first release.** `AgentBuilder::ui`, `Agent::ui_action`, and a `ui` event kind join slice 2's list, and the blocking `on_wait` callback is bridged the same way as `on_secret_request`.
 - **The `#[non_exhaustive]` change ships in 1.2.0, not 1.1.1.** It was already on `main`, and is now released in a minor version, which suits a change that breaks exhaustive matches.
 
-## Amendment: renumbered 1.4.0 and 1.4.1 (2026-12-04)
+## Amendment: renumbered 1.4.0 and 1.4.1 (2026-12-01)
 
-A release for local models (a stable prompt prefix for servers' prompt caches, and `[providers.ollama] think`) took 1.3.0, and the releases planned after 1.2.3 moved along. The Python bindings are now 1.4.0 and the TypeScript bindings 1.4.1, with ADR 0006's strict mode still landing alongside them. Nothing else in this decision changes. Where the text above says 1.3.0 or 1.3.1 for the bindings, read 1.4.0 or 1.4.1.
+Checkpointing tier 2 (`docs/checkpointing.md`) shipped as 1.3.0, a minor release because it adds to `sdk` (`Agent::continue_turn`, `Agent::can_continue`, `RunError::NotContinuable`). The Python bindings are now 1.4.0 and the TypeScript bindings 1.4.1; where the text above says 1.3.0 or 1.3.1 for them, read 1.4.0 or 1.4.1. Nothing else in this decision changes, except that the three methods join slice 2's list, so the bindings can continue an unfinished turn from their first release.
+
+## Amendment: renumbered 1.5.0 and 1.5.1 (2026-12-04)
+
+A release for local models (a stable prompt prefix for servers' prompt caches, and `[providers.ollama] think`) took 1.4.0, a minor release because it adds `config::Think`. The Python bindings are now 1.5.0 and the TypeScript bindings 1.5.1, with ADR 0006's strict mode still landing alongside them. Nothing else in this decision changes. Where the text above says 1.4.0 or 1.4.1 for the bindings, read 1.5.0 or 1.5.1.
