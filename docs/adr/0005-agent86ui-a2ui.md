@@ -66,7 +66,7 @@ What that means:
   - `Agent::ui_action(action)`, for the non-blocking path;
   - the `agent86_ui` types, re-exported from `sdk`.
 
-  The Python and TypeScript bindings (1.3.0, 1.3.1) bind these from their first release, so a TypeScript embedder can hand the events straight to Google's React or Lit renderer.
+  The Python and TypeScript bindings (1.5.0, 1.5.1; numbered 1.3.0 and 1.3.1 until 2026-12-01, then 1.4.0 and 1.4.1 until 2026-12-04) bind these from their first release, so a TypeScript embedder can hand the events straight to Google's React or Lit renderer.
 - **Safety, as on every path to the user.**
   - Every string in a message goes through the vault's redaction before it is emitted or recorded, and `${secret:NAME}` is never expanded in a surface.
   - The egress guardrail scans every string: in `redact` mode its values are redacted, and in `block` mode the call is refused with a result the model reads.

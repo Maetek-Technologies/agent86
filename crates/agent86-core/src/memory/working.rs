@@ -406,14 +406,20 @@ pub fn render_transcript(messages: &[Message]) -> String {
             ));
             continue;
         }
-        if !message.content.is_empty() {
+        // Beyond Python: a turn's message without the note agent86 added to it
+        // (the time and what was recalled then), which is no part of the history.
+        let content = match message.role {
+            Role::User => crate::prompt::without_turn_note(&message.content),
+            _ => &message.content,
+        };
+        if !content.is_empty() {
             // Beyond Python: an earlier summary is read whole.
             let limit = if holds_summary(message) {
                 TRANSCRIPT_MESSAGE_CHARS + SUMMARY_ALLOWANCE_CHARS
             } else {
                 TRANSCRIPT_MESSAGE_CHARS
             };
-            lines.push(format!("{label}: {}", clip(&message.content, limit)));
+            lines.push(format!("{label}: {}", clip(content, limit)));
         }
         for call in &message.tool_calls {
             let arguments = python_json_dumps(&Value::Object(call.arguments.clone()), false);
@@ -713,6 +719,15 @@ mod tests {
         assert!(cut.starts_with(&"h".repeat(100)), "{cut}");
         assert!(cut.ends_with(&"t".repeat(200)), "{cut}");
         assert!(cut.contains("[900 chars of transcript left out]"), "{cut}");
+    }
+
+    #[test]
+    fn transcripts_leave_out_the_note_on_a_turns_message() {
+        let noted = crate::prompt::with_turn_note("find the config", "Current date and time: now.");
+        assert_eq!(
+            render_transcript(&[msg(Role::User, &noted)]),
+            "USER: find the config"
+        );
     }
 
     #[test]

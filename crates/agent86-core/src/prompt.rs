@@ -39,10 +39,10 @@ Debugging:
   about your own code paths, not as proof the environment is flaky.
 ";
 
-/// The current time, for the end of a turn's system message. Beyond Python, whose
-/// prompt carries no date: without one, a model cannot tell that a page cached
-/// hours ago is stale, nor what "today" is. UTC is given too, since tools often
-/// stamp their results in UTC. Fixed for a turn, so its steps share one prompt.
+/// The current time, for a turn's note ([`with_turn_note`]) and the end of a
+/// sub-agent's system message. Beyond Python, whose prompt carries no date:
+/// without one, a model cannot tell that a page cached hours ago is stale, nor
+/// what "today" is. UTC is given too, since tools often stamp their results in UTC.
 pub fn time_note(now: &jiff::ZonedDateTime) -> String {
     format!(
         "Current date and time: {} (UTC{}), which is {} UTC. Tool results can be cached \
@@ -51,6 +51,39 @@ pub fn time_note(now: &jiff::ZonedDateTime) -> String {
         now.strftime("%:z"),
         now.timestamp().strftime("%Y-%m-%d %H:%M"),
     )
+}
+
+/// Opens the note agent86 adds to a turn's message ([`with_turn_note`]).
+pub const TURN_NOTE_OPEN: &str = "<agent86-context>";
+
+/// Closes the note agent86 adds to a turn's message.
+pub const TURN_NOTE_CLOSE: &str = "</agent86-context>";
+
+/// The turn's message as it is saved and sent: the user's `text`, then `note`
+/// (the time the turn started and anything recalled) in an `<agent86-context>`
+/// block. Beyond Python, which puts its recall note in the system message.
+///
+/// The note rides on the turn's own message, not the system message, so that a
+/// request's start is the same in every turn. A local server (Ollama, llama.cpp,
+/// vLLM, LM Studio) reuses what it computed for the longest prefix the new
+/// request shares with the last one; a system message that changed every turn
+/// (the time did) shared none, and each turn read the whole conversation again:
+/// 80 seconds for 129k tokens before a one-line `git push`, where the steps
+/// after it took 2. Saving the note with the message keeps the earlier turns'
+/// bytes the same in later requests too. It is not a message of its own, because
+/// two user messages in a row break chat templates that require roles to
+/// alternate. Every surface that shows the user's words strips it
+/// ([`without_turn_note`]).
+pub fn with_turn_note(text: &str, note: &str) -> String {
+    format!("{text}\n\n{TURN_NOTE_OPEN}\n{note}\n{TURN_NOTE_CLOSE}")
+}
+
+/// `text` without the note [`with_turn_note`] added: the user's own words.
+/// Text that does not end with a note is returned whole.
+pub fn without_turn_note(text: &str) -> &str {
+    text.strip_suffix(TURN_NOTE_CLOSE)
+        .and_then(|body| body.rfind(&format!("\n\n{TURN_NOTE_OPEN}\n")))
+        .map_or(text, |start| &text[..start])
 }
 
 /// Where `run_command` and `python_exec` run, for the environment line (beyond
@@ -136,6 +169,31 @@ mod tests {
              2026-10-30 01:05 UTC. Tool results can be cached or out of date: when the \
              question is about the present, check the dates they carry."
         );
+    }
+
+    #[test]
+    fn a_turn_note_follows_the_message_and_strips_back_to_it() {
+        let noted = with_turn_note("push it", "Current date and time: now.");
+        assert_eq!(
+            noted,
+            "push it\n\n<agent86-context>\nCurrent date and time: now.\n</agent86-context>"
+        );
+        assert_eq!(without_turn_note(&noted), "push it");
+        // Mention blocks before the note stay; only the note goes.
+        let mentioned = with_turn_note("see @a.txt\n\n```a.txt\nx\n```", "n");
+        assert_eq!(
+            without_turn_note(&mentioned),
+            "see @a.txt\n\n```a.txt\nx\n```"
+        );
+        // Text without a note, or merely mentioning the tag, is left whole.
+        for text in [
+            "plain",
+            "",
+            "ends with </agent86-context>",
+            "<agent86-context>\nx\n</agent86-context>",
+        ] {
+            assert_eq!(without_turn_note(text), text);
+        }
     }
 
     #[test]

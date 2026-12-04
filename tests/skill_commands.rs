@@ -164,6 +164,7 @@ fn last_user(body: &Value) -> String {
         .rev()
         .find(|message| message["role"] == "user")
         .and_then(|message| message["content"].as_str())
+        .map(agent86::prompt::without_turn_note)
         .unwrap()
         .to_owned()
 }
@@ -248,7 +249,7 @@ async fn a_skill_turn_sends_the_instructions_and_restricts_tools_from_the_first_
         .iter()
         .find(|message| message.role == Role::User)
         .unwrap();
-    assert_eq!(saved.content, sent);
+    assert_eq!(agent86::prompt::without_turn_note(&saved.content), sent);
 
     // The restriction ended with the turn.
     harness

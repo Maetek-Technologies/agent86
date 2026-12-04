@@ -100,7 +100,8 @@ Version 1.3.0 (2026-12-01) does everything the Python version did, and more; [do
 - [x] 1.3.0: a turn that stopped partway (a provider error, a limit, a cancel, a closed tab, a process that died) continued from its last step with `run --continue`, `/continue` in the terminal and editors, or `Agent::continue_turn`, its budget carried over and its approvals asked again (released 2026-12-01; see [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md))
 - [ ] 1.3.1: scheduled jobs, which the agent schedules for itself and a per-user OS timer runs with no session open, pausing at an approval instead of failing (planned, see [docs/scheduling.md](docs/scheduling.md))
 - [ ] 1.3.2: vault secrets (`${secret:NAME}`) in MCP server settings (planned; the release roadmap is in [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md))
-- [ ] 1.4.0 and 1.4.1: Python and TypeScript bindings for the library, as `agent86-core` on PyPI and `@maetek/agent86-core` on npm (planned, see [ADR 0004](docs/adr/0004-python-and-typescript-bindings.md))
+- [ ] 1.4.0: local models, faster: every request starts with what the one before it sent, so a local server's prompt cache holds and a long session no longer reads its whole conversation again at every turn, plus `[providers.ollama] think` to set how much a thinking model thinks (built, not yet released)
+- [ ] 1.5.0 and 1.5.1: Python and TypeScript bindings for the library, as `agent86-core` on PyPI and `@maetek/agent86-core` on npm (planned, see [ADR 0004](docs/adr/0004-python-and-typescript-bindings.md))
 
 Notes for every release are in [docs/releases](docs/releases).
 

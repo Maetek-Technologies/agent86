@@ -146,9 +146,10 @@ async fn piped_input_runs_turns_and_commands_until_end_of_input() {
     // No banner, no colour: stdout is not a terminal.
     assert!(!text.contains('╭') && !text.contains('\x1b'));
     let sent = &server.requests()[0];
+    assert_eq!(sent.body["messages"][1]["role"], "user");
     assert_eq!(
-        sent.body["messages"][1],
-        serde_json::json!({"role": "user", "content": "Say hello"})
+        agent86::prompt::without_turn_note(sent.body["messages"][1]["content"].as_str().unwrap()),
+        "Say hello"
     );
 }
 
@@ -182,7 +183,7 @@ async fn mentions_inline_files_and_report_what_was_not_attached() {
     );
     let sent = &server.requests()[0];
     assert_eq!(
-        sent.body["messages"][1]["content"],
+        agent86::prompt::without_turn_note(sent.body["messages"][1]["content"].as_str().unwrap()),
         "Summarize @notes.txt and @missing.txt\n\n\
          --- @notes.txt (1 lines) ---\n```\nremember the milk\n```\n\n\
          --- @missing.txt (not attached) ---\nno such file or directory"
@@ -444,6 +445,7 @@ fn last_user_message(request: &support::Recorded) -> String {
         .rev()
         .find(|message| message["role"] == "user")
         .and_then(|message| message["content"].as_str())
+        .map(agent86::prompt::without_turn_note)
         .unwrap()
         .to_owned()
 }
@@ -850,7 +852,13 @@ async fn continue_goes_on_with_a_turn_that_failed_and_refuses_otherwise() {
 
     let requests = server.requests();
     assert_eq!(requests.len(), 3);
-    assert_eq!(last_user_message(&requests[2]), "Look around");
+    // The continued request adds a second note, the continued one, in the
+    // request only.
+    let continued = last_user_message(&requests[2]);
+    assert_eq!(
+        agent86::prompt::without_turn_note(&continued),
+        "Look around"
+    );
     let last = requests[2].body["messages"]
         .as_array()
         .unwrap()

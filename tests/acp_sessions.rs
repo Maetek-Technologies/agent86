@@ -110,7 +110,8 @@ async fn sessions_are_listed_under_their_recorded_directory_and_unknown_ones_onl
         move || {
             let mut backend = HarnessBackend::new(config)
                 .unwrap()
-                .with_home(Some(home.clone()));
+                .with_home(Some(home.clone()))
+                .without_model_lists();
             // An editor session in the project, given its name with `/rename` (it has
             // no message, so it would not be listed otherwise).
             let editor = backend.new_session(&project, Vec::new()).unwrap();

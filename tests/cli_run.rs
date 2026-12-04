@@ -3,6 +3,7 @@
 #[path = "../crates/agent86-core/tests/support/mod.rs"]
 mod support;
 
+use agent86::prompt::without_turn_note;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -156,7 +157,10 @@ async fn a_run_killed_mid_turn_keeps_its_finished_steps_for_the_next_one() {
             .any(|text| text.contains("remember the milk")),
         "{messages}"
     );
-    assert_eq!(contents.last().copied(), Some("Go on"));
+    assert_eq!(
+        contents.last().copied().map(without_turn_note),
+        Some("Go on")
+    );
 }
 
 /// The workspace's one saved session: its id and state.
@@ -243,13 +247,24 @@ async fn run_continue_goes_on_from_a_failed_turn_without_a_new_message() {
     assert_eq!(document["steps"], 2);
 
     let sent = sent_messages(&server, 2);
+    // The note rides on the turn's message in the request, after the note the
+    // message was first sent with, and never in the system message.
     assert!(
-        sent[0].1.contains(agent86::agent::CONTINUED_NOTE),
+        !sent[0].1.contains(agent86::agent::CONTINUED_NOTE),
         "{sent:?}"
     );
     let roles: Vec<&str> = sent.iter().map(|(role, _)| role.as_str()).collect();
     assert_eq!(roles, ["system", "user", "assistant", "tool"]);
-    assert_eq!(sent[1].1, "Read the notes");
+    let first = user_of(&server, 0);
+    assert!(sent[1].1.starts_with(&first), "{sent:?}");
+    assert!(
+        sent[1].1.contains(agent86::agent::CONTINUED_NOTE),
+        "{sent:?}"
+    );
+    assert_eq!(
+        agent86::prompt::without_turn_note(agent86::prompt::without_turn_note(&sent[1].1)),
+        "Read the notes"
+    );
     assert!(sent[3].1.contains("remember the milk"));
 
     let (_, finished) = only_session(&workspace);
@@ -431,13 +446,23 @@ fn stderr(output: &Output) -> String {
     text(&output.stderr)
 }
 
-/// A turn's system message without the time line every turn ends it with.
-fn without_time(system: &str) -> &str {
-    let (head, note) = system
-        .rsplit_once("\n\nCurrent date and time: ")
-        .unwrap_or_else(|| panic!("no time line: {system}"));
+/// A turn's system message, which carries no time (the turn's own message does,
+/// so the system message stays the same from turn to turn).
+fn stable_system(system: &str) -> &str {
+    assert!(!system.contains("Current date and time"), "{system}");
+    without_specialties(system)
+}
+
+/// The note agent86 adds to a turn's message: its time line, then any recall.
+fn turn_note(content: &str) -> &str {
+    let note = content
+        .strip_suffix("\n</agent86-context>")
+        .and_then(|body| body.rsplit_once("\n\n<agent86-context>\n"))
+        .unwrap_or_else(|| panic!("no note: {content}"))
+        .1;
+    assert!(note.starts_with("Current date and time: "), "{note}");
     assert!(note.contains(" UTC. Tool results can be cached"), "{note}");
-    without_specialties(head)
+    note
 }
 
 /// `system` without the list of specialist sub-agents that ends it when
@@ -704,13 +729,13 @@ Environment: agent86 v{}. Default model: mock:test/model. {} Sandbox: subprocess
         agent86::prompt::platform_note(agent86::config::SandboxMode::Subprocess),
     );
     assert_eq!(
-        without_time(messages[0]["content"].as_str().unwrap()),
+        stable_system(messages[0]["content"].as_str().unwrap()),
         expected_system
     );
-    assert_eq!(
-        messages[1],
-        serde_json::json!({"role": "user", "content": "Say hello"})
-    );
+    assert_eq!(messages[1]["role"], "user");
+    let content = messages[1]["content"].as_str().unwrap();
+    assert_eq!(without_turn_note(content), "Say hello");
+    turn_note(content);
     assert_eq!(sent.body["max_completion_tokens"], 8192);
     assert_eq!(sent.body["temperature"], 0.0);
 }
@@ -744,7 +769,10 @@ async fn run_skill_sends_the_skill_and_an_unknown_one_fails_before_the_model() {
         "{sent}"
     );
     assert!(sent.contains("Write notes in the past tense."), "{sent}");
-    assert!(sent.ends_with("\n\nRequest: for 1.0.16"), "{sent}");
+    assert!(
+        without_turn_note(sent).ends_with("\n\nRequest: for 1.0.16"),
+        "{sent}"
+    );
 
     let unknown = workspace.run(&["run", "--skill", "nope", "hi"]).await;
     assert_eq!(unknown.status.code(), Some(1));
@@ -1060,7 +1088,7 @@ async fn the_system_prompt_reports_overridden_model_and_sandbox() {
         .unwrap()
         .to_owned();
     assert!(
-        without_time(&system).ends_with(&format!(
+        stable_system(&system).ends_with(&format!(
             "Default model: mock:other-model. {} Sandbox: docker.",
             agent86::prompt::platform_note(agent86::config::SandboxMode::Docker)
         )),
@@ -1765,7 +1793,10 @@ async fn failed_turns_are_saved_in_the_error_phase() {
     let state: Value = serde_json::from_str(&json).unwrap();
     assert_eq!(title.as_deref(), Some("this will fail"));
     assert_eq!(state["phase"], "error");
-    assert_eq!(state["messages"][0]["content"], "this will fail");
+    assert_eq!(
+        without_turn_note(state["messages"][0]["content"].as_str().unwrap()),
+        "this will fail"
+    );
     assert!(state["last_turn"].is_object());
 }
 
@@ -1790,6 +1821,14 @@ async fn memory_can_be_turned_off() {
         "Memory is disabled in config. Set `[memory] enabled = true` to turn it on \
          (`agent86 config path` shows which file to edit).\n"
     );
+}
+
+/// The last message of the `index`th request, the turn's own.
+fn user_of(server: &MockServer, index: usize) -> String {
+    let messages = server.requests()[index].body["messages"].clone();
+    let last = messages.as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "user");
+    last["content"].as_str().unwrap().to_owned()
 }
 
 /// The system message of the `index`th request.
@@ -1819,17 +1858,21 @@ async fn finished_turns_are_recalled_into_later_similar_tasks() {
         assert!(output.status.success(), "{}", stderr(&output));
     }
 
-    // Nothing to recall on the first turn; the second is told what happened.
+    // Nothing to recall on the first turn; the second is told what happened, in
+    // its own message's note (Python's system message would carry it).
     let note = "Relevant past experience (from memory; may help or warn):\n\
                 - task: 'list the files in this directory' -> README.md and notes.txt";
-    assert!(!system_of(&server, 0).contains("Relevant past experience"));
+    assert!(!turn_note(&user_of(&server, 0)).contains("Relevant past experience"));
     assert!(
-        system_of(&server, 1).ends_with(&format!("\n\n{note}")),
+        turn_note(&user_of(&server, 1)).ends_with(&format!(" carry.\n\n{note}")),
         "{}",
-        system_of(&server, 1)
+        user_of(&server, 1)
     );
     // An unrelated task recalls nothing.
-    assert!(!system_of(&server, 2).contains("Relevant past experience"));
+    assert!(!turn_note(&user_of(&server, 2)).contains("Relevant past experience"));
+    // The system message is the same in all three.
+    assert_eq!(system_of(&server, 0), system_of(&server, 1));
+    assert_eq!(system_of(&server, 1), system_of(&server, 2));
 
     // With memory on, the agent can remember and recall facts.
     let names: Vec<String> = server.requests()[0].body["tools"]
@@ -2442,7 +2485,10 @@ async fn long_sessions_are_compacted_into_a_summary() {
     ])
     .await;
     let workspace = Workspace::with_mock_provider("compaction", &server);
-    workspace.append_project_config("\n[limits]\nmax_context_tokens = 260\n");
+    // Each turn's message carries its note (about 62 tokens, a token more or less
+    // with the weekday's name), so three turns take about 440 tokens and the
+    // fourth about 505.
+    workspace.append_project_config("\n[limits]\nmax_context_tokens = 475\n");
     let session = long_session(&workspace).await;
 
     let fourth = workspace
@@ -2462,7 +2508,7 @@ async fn long_sessions_are_compacted_into_a_summary() {
     );
 
     let requests = server.requests();
-    // The third turn still fit (259 tokens); the fourth is the first over budget.
+    // The third turn still fit; the fourth is the first over budget.
     assert_eq!(
         request_roles(&requests[2]),
         ["system", "user", "assistant", "user", "assistant", "user"]
@@ -2520,7 +2566,9 @@ async fn long_sessions_are_compacted_into_a_summary() {
     let event = &events[0];
     assert_eq!(event["status"], "ok");
     assert_eq!(event["dropped"], 1);
-    assert_eq!(event["dropped_tokens"], 250);
+    // 250 for the note to remember, about 60 more for its turn's note.
+    let dropped = event["dropped_tokens"].as_u64().unwrap();
+    assert!((300..=320).contains(&dropped), "{dropped}");
     assert_eq!(event["kept"], 7);
     assert_eq!(event["model"], "test/model");
 
@@ -2559,7 +2607,7 @@ async fn a_failed_summary_falls_back_to_dropping_the_oldest_turns() {
     ])
     .await;
     let workspace = Workspace::with_mock_provider("compaction-failed", &server);
-    workspace.append_project_config("\n[limits]\nmax_context_tokens = 260\n");
+    workspace.append_project_config("\n[limits]\nmax_context_tokens = 475\n");
     let session = long_session(&workspace).await;
 
     let fourth = workspace
@@ -2613,7 +2661,7 @@ async fn drop_mode_trims_requests_without_summarizing() {
     .await;
     let workspace = Workspace::with_mock_provider("compaction-drop", &server);
     workspace
-        .append_project_config("\n[limits]\nmax_context_tokens = 260\ncompaction = \"drop\"\n");
+        .append_project_config("\n[limits]\nmax_context_tokens = 475\ncompaction = \"drop\"\n");
     let session = long_session(&workspace).await;
 
     let fourth = workspace
@@ -2685,7 +2733,7 @@ async fn skills_are_advertised_loaded_and_enforce_their_tool_list() {
     // Advertised: names and one-line descriptions in the system message, and the tool.
     let system = requests[0].body["messages"][0]["content"].as_str().unwrap();
     assert!(
-        without_time(system).ends_with(
+        stable_system(system).ends_with(
             "\n\nAvailable skills (call use_skill with the name to load full instructions):\n\
              - release-notes: Draft release notes from the changelog. [tools while active: read_file]\n\
              - style: House style."

@@ -17,6 +17,7 @@ use agent86::guardrails::{Guardrails, UNTRUSTED_BANNER};
 use agent86::limits::{LimitHit, LimitKind};
 use agent86::observability::Recorder;
 use agent86::otel::{Destination, Tracer};
+use agent86::prompt::without_turn_note;
 use agent86::provider::openai::{OpenAiConfig, OpenAiProvider};
 use agent86::router::{RoutedModel, Router};
 use agent86::session::{AgentState, SessionStore};
@@ -28,6 +29,11 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use support::{sse_reasoning, sse_text, sse_tool_calls, MockServer, Reply};
+
+/// A sent message's text without the note agent86 adds to each turn's message.
+fn words(content: &Value) -> &str {
+    without_turn_note(content.as_str().unwrap_or_else(|| panic!("{content}")))
+}
 
 /// A throwaway workspace with a couple of files in it.
 struct Workspace {
@@ -272,10 +278,8 @@ async fn tool_results_are_fed_back_and_the_turn_ends_with_text() {
     let second = requests[1].body["messages"].as_array().unwrap();
     assert_eq!(second.len(), 4);
     assert_eq!(second[0]["role"], "system");
-    assert_eq!(
-        second[1],
-        json!({"role": "user", "content": "What is here?"})
-    );
+    assert_eq!(second[1]["role"], "user");
+    assert_eq!(words(&second[1]["content"]), "What is here?");
     assert_eq!(
         second[2],
         json!({
@@ -676,10 +680,8 @@ async fn an_empty_answer_is_asked_for_once_on_that_request_only() {
     // The empty reply is not in the history; the request ends with the question.
     let second = requests[1].body["messages"].as_array().unwrap().clone();
     assert_eq!(second.len(), 3);
-    assert_eq!(
-        second[1],
-        json!({"role": "user", "content": "capital of France?"})
-    );
+    assert_eq!(second[1]["role"], "user");
+    assert_eq!(words(&second[1]["content"]), "capital of France?");
     assert_eq!(second[2], json!({"role": "user", "content": ANSWER_PROMPT}));
 }
 
@@ -997,6 +999,76 @@ async fn a_model_out_of_steps_is_not_asked_again() {
     assert_eq!(server.requests().len(), 1);
 }
 
+/// Beyond Python: each request begins with everything the one before it sent,
+/// across steps and across turns, so a server's prompt cache (a local model's
+/// especially) only ever computes what is new. The time and any recall note ride
+/// on each turn's own message, never the system message.
+#[tokio::test]
+async fn every_request_extends_the_last_so_a_prompt_cache_keeps_its_prefix() {
+    let server = MockServer::start(vec![
+        sse_tool_calls(&[("c1", "list_dir", r#"{"path": "."}"#)]),
+        sse_text("Nothing here.", "stop"),
+        sse_text("Still nothing.", "stop"),
+    ])
+    .await;
+    let workspace = Workspace::new("stable-prefix");
+    let harness = Harness {
+        provider: std::sync::Arc::new(provider(&server)),
+        router: Default::default(),
+        tracer: Default::default(),
+        registry: builtin_registry(),
+        context: ToolContext::new(&workspace.root).unwrap(),
+        limits: limits(),
+        agents: agents(),
+        system: system(),
+        max_tokens: 1024,
+        session_limits: Default::default(),
+        context_window: 128_000,
+        gate: ask_gate(),
+        guardrails: guardrails(IngressMode::Warn, EgressMode::Warn),
+        recorder: Recorder::disabled(),
+        mcp: None,
+        memory: None,
+        cancel: Default::default(),
+        subagents: Default::default(),
+        calibration: Default::default(),
+        verify: Default::default(),
+    };
+    let mut state = AgentState::new();
+    for goal in ["what is here?", "and now?"] {
+        harness.run_turn(&mut state, goal, |_| {}).await.unwrap();
+    }
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    for pair in requests.windows(2) {
+        let before = pair[0].body["messages"].as_array().unwrap();
+        let after = pair[1].body["messages"].as_array().unwrap();
+        assert!(
+            after.len() > before.len() && after.starts_with(before),
+            "{before:#?}\n{after:#?}"
+        );
+    }
+    let system = requests[2].body["messages"][0]["content"].as_str().unwrap();
+    assert!(!system.contains("Current date and time"), "{system}");
+    // Each turn's message carries its own note, and the session keeps it, so
+    // the next turn sends the same bytes.
+    let turns: Vec<&str> = state
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .map(|message| message.content.as_str())
+        .collect();
+    assert_eq!(turns.len(), 2);
+    for (turn, goal) in turns.iter().zip(["what is here?", "and now?"]) {
+        assert_eq!(without_turn_note(turn), goal);
+        assert!(
+            turn.contains("\n\n<agent86-context>\nCurrent date and time: "),
+            "{turn}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn reasoning_is_reported_apart_from_the_output_and_kept_out_of_the_history() {
     let server = MockServer::start(vec![
@@ -1046,7 +1118,7 @@ async fn reasoning_is_reported_apart_from_the_output_and_kept_out_of_the_history
     let history: Vec<(Role, &str)> = state
         .messages
         .iter()
-        .map(|message| (message.role, message.content.as_str()))
+        .map(|message| (message.role, without_turn_note(&message.content)))
         .collect();
     assert_eq!(history, [(Role::User, "go"), (Role::Assistant, "Done.")]);
     assert_eq!(state.steps.len(), 2);
@@ -1722,7 +1794,7 @@ async fn a_cancel_wakes_a_stalled_stream_and_keeps_the_partial_exchange() {
     // The user stopped the agent, they did not undo it: the question stays.
     assert_eq!(state.phase, AgentPhase::Error);
     assert_eq!(state.messages.len(), 1);
-    assert_eq!(state.messages[0].content, "Say hello");
+    assert_eq!(without_turn_note(&state.messages[0].content), "Say hello");
     assert!(state.last_turn.is_some());
     let end = trace_events(&traces).pop().unwrap();
     assert_eq!(end["kind"], "turn_end");
@@ -1922,7 +1994,7 @@ async fn a_reply_that_spent_the_whole_cap_before_any_text_is_asked_again_with_mo
     assert_eq!(requests[1].body["max_completion_tokens"], 4096);
     // The empty reply is not part of the conversation; both calls are steps.
     let messages = requests[1].body["messages"].as_array().unwrap();
-    assert_eq!(messages.last().unwrap()["content"], "go");
+    assert_eq!(words(&messages.last().unwrap()["content"]), "go");
     assert_eq!(state.steps.len(), 2);
     assert_eq!(state.last_turn.as_ref().unwrap().continuations, 0);
 }
@@ -2594,12 +2666,13 @@ async fn a_long_single_turn_compacts_inside_itself_and_keeps_its_goal() {
         transcript.contains("TOOL result of read_file"),
         "{transcript}"
     );
-    // The next request leads with the goal, verbatim, and the progress after it.
-    let expected = format!("{LONG_GOAL}\n\n{PROGRESS_HEADER}\n{summary}");
-    assert_eq!(
-        requests[5].body["messages"][1]["content"],
-        expected.as_str()
-    );
+    // The next request leads with the goal, verbatim with its note, and the
+    // progress after it.
+    let first = requests[5].body["messages"][1]["content"].as_str().unwrap();
+    let noted = first
+        .strip_suffix(&format!("\n\n{PROGRESS_HEADER}\n{summary}"))
+        .unwrap_or_else(|| panic!("{first}"));
+    assert_eq!(without_turn_note(noted), LONG_GOAL);
     assert_eq!(
         request_roles(&requests[5]),
         [
@@ -2614,7 +2687,7 @@ async fn a_long_single_turn_compacts_inside_itself_and_keeps_its_goal() {
         ]
     );
     // The history keeps it too, and the turn's answer is still its own.
-    assert_eq!(state.messages[0].content, expected);
+    assert_eq!(state.messages[0].content, first);
     assert_eq!(final_answer(&state.messages), "done");
     assert_eq!(state.last_turn.as_ref().unwrap().compactions, 1);
 
@@ -2664,7 +2737,7 @@ async fn fitting_keeps_the_goal_and_says_once_that_it_left_messages_out() {
     let requests = server.requests();
     for request in &requests[3..] {
         // Python's fit would lead with the oldest round trip it kept; the goal stays.
-        assert_eq!(request.body["messages"][1]["content"], LONG_GOAL);
+        assert_eq!(words(&request.body["messages"][1]["content"]), LONG_GOAL);
         assert_eq!(request.body["messages"][2]["role"], "assistant");
     }
     assert_eq!(

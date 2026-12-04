@@ -81,6 +81,15 @@ impl Provider for Scripted {
     }
 }
 
+/// A sent message's text without the note the agent adds to each turn's message
+/// (an `<agent86-context>` block holding the time and anything recalled).
+fn words(content: &str) -> &str {
+    content
+        .strip_suffix("</agent86-context>")
+        .and_then(|body| body.rfind("\n\n<agent86-context>\n"))
+        .map_or(content, |start| &content[..start])
+}
+
 fn text(answer: &str) -> Completion {
     Completion {
         text: answer.to_owned(),
@@ -207,9 +216,16 @@ async fn turns_continue_the_conversation_and_state_round_trips() {
     let contents: Vec<_> = provider.requests()[1]
         .messages
         .iter()
-        .map(|message| message.content.clone())
+        .map(|message| words(&message.content).to_owned())
         .collect();
     assert!(contents.contains(&"one".to_owned()) && contents.contains(&"first".to_owned()));
+    // Every request starts with the same system message; the time and anything
+    // recalled ride on each turn's own message, so a prompt cache keeps its prefix.
+    let requests = provider.requests();
+    assert_eq!(requests[0].messages[0], requests[1].messages[0]);
+    assert!(requests[1].messages[1]
+        .content
+        .contains("\n\n<agent86-context>\nCurrent date and time: "));
 
     // The conversation saves as the session database's `state_json`, and resumes.
     let conversation = agent.conversation();
@@ -557,15 +573,22 @@ async fn memory_saves_resumes_and_recalls() {
         .collect();
     assert!(contents.contains(&"Noted.".to_owned()), "{contents:?}");
 
-    // A new session gets the finished turn recalled into its system message.
+    // A new session gets the finished turn recalled into its turn's message.
     let mut fresh = build().build().unwrap();
     assert_ne!(fresh.session_id(), id);
     fresh
         .run("Remember that I prefer metric units")
         .await
         .unwrap();
-    let system = &provider.requests()[3].messages[0].content;
-    assert!(system.contains("Relevant past experience"), "{system}");
+    let request = &provider.requests()[3];
+    let turn = &request.messages.last().unwrap().content;
+    assert!(turn.contains("Relevant past experience"), "{turn}");
+    assert!(!request.messages[0]
+        .content
+        .contains("Relevant past experience"));
+    // What the conversation shows is what the user sent.
+    let shown = fresh.conversation().messages();
+    assert_eq!(shown[0].text, "Remember that I prefer metric units");
 }
 
 #[test]
@@ -1954,7 +1977,7 @@ async fn an_action_after_the_turn_becomes_the_next_user_message() {
     let last = requests.last().unwrap().messages.last().unwrap();
     assert_eq!(last.role, Role::User);
     assert_eq!(
-        last.content,
+        words(&last.content),
         "[ui action] submit on form: {\"name\": \"Ada\"}"
     );
     let log = std::fs::read_to_string(trace.join("trace.jsonl")).unwrap();
@@ -2041,7 +2064,7 @@ async fn an_action_goes_through_the_vault_and_the_ingress_guardrail() {
     let requests = provider.requests();
     let last = &requests.last().unwrap().messages.last().unwrap().content;
     assert_eq!(
-        last,
+        words(last),
         "[ui action] submit on form: {\"name\": \"${secret:API_TOKEN}\"}"
     );
     // An injection in what the user entered is refused before any model call.
@@ -2229,7 +2252,10 @@ async fn a_turn_stopped_by_its_limit_continues_with_its_budget_carried_over() {
         .count();
     assert_eq!(users, 1);
     assert_eq!(request.messages.last().unwrap().role, Role::Tool);
-    assert!(request.messages[0].content.contains("Time has passed"));
+    // In a second note on the turn's message, in the request only; the system
+    // message stays the same for a prompt cache.
+    assert!(!request.messages[0].content.contains("Time has passed"));
+    assert!(request.messages[1].content.contains("Time has passed"));
 
     // A finished turn has nothing left to continue, and the model is not called.
     assert!(!resumed.can_continue());

@@ -170,8 +170,10 @@ The open questions below are settled this way:
   any model call, and says to pass `--max-steps`.
 - **The budget:** steps, cost, and the error streak carry over; the wall clock
   starts again, since the time the turn sat stopped was not work.
-- **Telling the model:** `agent::CONTINUED_NOTE` goes in the system message for
-  the rest of the turn, not in the history.
+- **Telling the model:** `agent::CONTINUED_NOTE`, with the time the turn
+  continued, goes in a second `<agent86-context>` block on the turn's message
+  in every request for the rest of the turn, not in the history (since 1.4.0;
+  1.3.0 put it in the system message, which a prompt cache needs unchanged).
 - **Calls left unanswered:** a breaker that trips mid-batch used to return
   before the rest of the batch was recorded (Python still does). The loop now
   records the rest of the batch first, and a continued turn answers any call an

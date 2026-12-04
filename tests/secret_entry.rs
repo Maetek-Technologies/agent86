@@ -213,11 +213,8 @@ async fn an_entered_secret_reaches_tools_but_never_the_model_the_history_or_the_
     // From then on the system message names it.
     let system = second[0]["content"].as_str().unwrap();
     assert!(system.contains("## Secrets\n"), "{system}");
-    // The secrets section is last before the turn's time line.
-    assert!(
-        system.contains("\n- API_TOKEN\n\nCurrent date and time: "),
-        "{system}"
-    );
+    // The secrets section is last; the time is on the turn's message.
+    assert!(system.ends_with("\n- API_TOKEN"), "{system}");
     // The command saw the value; the model sees the placeholder in its place.
     let third = requests[2].body["messages"].as_array().unwrap();
     let observed = third.last().unwrap()["content"].as_str().unwrap();
@@ -267,7 +264,10 @@ async fn a_secret_in_the_users_text_or_the_models_reply_is_replaced() {
     drop(harness);
 
     let sent = &server.requests()[0].body["messages"];
-    assert_eq!(sent[1]["content"], format!("my token is {PLACEHOLDER}"));
+    assert_eq!(
+        agent86::prompt::without_turn_note(sent[1]["content"].as_str().unwrap()),
+        format!("my token is {PLACEHOLDER}")
+    );
     let expected = format!("You told me {PLACEHOLDER}; I will not repeat it.");
     assert_eq!(output, expected);
     assert_eq!(streamed, expected);

@@ -36,7 +36,7 @@ use crate::memory::working::{
     SUMMARY_SYSTEM_PROMPT,
 };
 use crate::observability::Recorder;
-use crate::prompt::time_note;
+use crate::prompt::{time_note, with_turn_note, without_turn_note};
 use crate::provider::reasoning::REASONING_LOOP;
 use crate::provider::{Provider, ProviderError};
 use crate::pyjson::{python_float_repr, python_json_dumps};
@@ -151,10 +151,11 @@ pub fn ollama_loop_hint(model: &str) -> String {
 /// What a cancelled turn says, as Python's `_cancelled`.
 pub const CANCELLED_NOTICE: &str = "\n[cancelled]\n";
 
-/// What a continued turn tells the model, in its system message for the rest of
-/// the turn (beyond Python; checkpointing tier 2), so it checks before trusting
-/// what it saw before the stop. Not a message in the history, which keeps showing
-/// what really happened.
+/// What a continued turn tells the model, in a second `<agent86-context>` block
+/// on the turn's message in every request for the rest of the turn (beyond
+/// Python; checkpointing tier 2), so it checks before trusting what it saw before
+/// the stop. Not saved in the history, which keeps showing what really happened,
+/// and not in the system message, which stays the same for a prompt cache.
 pub const CONTINUED_NOTE: &str = "This turn stopped before it finished and is now continuing \
      at the user's request. Time has passed: files and anything else your earlier tool calls \
      looked at may have changed, and calls made just before the stop may have run without \
@@ -507,8 +508,8 @@ pub struct Harness {
     /// Live MCP servers; their section of the system message is rebuilt for every
     /// request, because servers drop, reconnect, and change their tools mid-turn.
     pub mcp: Option<std::sync::Arc<crate::mcp::McpManager>>,
-    /// Long-term memory: past episodes are recalled into each turn's system
-    /// message and every finished turn is recorded; `None` runs statelessly.
+    /// Long-term memory: past episodes are recalled into each turn's message
+    /// (Python puts them in the system message) and every finished turn is recorded; `None` runs statelessly.
     pub memory: Option<crate::session::SessionStore>,
     /// Stops the running turn at its next safe point.
     pub cancel: CancelToken,
@@ -524,16 +525,18 @@ pub struct Harness {
 
 impl Harness {
     /// The system message for the next request: the prompt plus, when MCP servers
-    /// are live, their section, then the turn's recall note, as Python's
-    /// `_system_content`. Beyond Python, the names of the secrets the user entered
-    /// come before the recall note, when there are any.
-    pub(crate) fn system_message(&self, extra: Option<&str>) -> Message {
+    /// are live, their section, as Python's `_system_content`. Beyond Python, the
+    /// names of the secrets the user entered come after it, when there are any,
+    /// and the turn's recall note and time ride on the turn's message instead
+    /// (`crate::prompt::with_turn_note`), so the system message stays the same
+    /// from turn to turn and a provider's prompt cache keeps its prefix.
+    pub(crate) fn system_message(&self) -> Message {
         let offered = self.delegation_offered(&self.context, 0);
         // Beyond Python: under `run --agent`, the specialty's filtered prompt.
         if let Some((persona, preloaded, _, _)) = self.subagents.main() {
-            return self.filtered_system(&persona, &self.context, &preloaded, offered, extra);
+            return self.filtered_system(&persona, &self.context, &preloaded, offered, None);
         }
-        self.system_for(&self.context, offered, extra)
+        self.system_for(&self.context, offered, None)
     }
 
     /// [`Harness::system_message`] for `ctx`, an unrestricted context (the main
@@ -774,7 +777,6 @@ impl Harness {
     async fn compact_if_needed(
         &self,
         state: &mut AgentState,
-        extra_system: Option<&str>,
         summary: &mut TurnSummary,
         breaker: &mut CircuitBreaker,
         window: &mut TurnWindow<'_>,
@@ -782,7 +784,7 @@ impl Harness {
         if self.limits.compaction != CompactionMode::Summarize {
             return None;
         }
-        let system = self.system_message(extra_system);
+        let system = self.system_message();
         let budget = self.context_budget(&system, &self.request_tools());
         // Beyond Python: judged on what a request would carry, so a history that
         // fits once its older results are aged costs no summary.
@@ -1030,7 +1032,7 @@ impl Harness {
         continuation: &Continuation,
         on_event: impl FnMut(TurnEvent<'_>),
     ) -> Result<String, HarnessError> {
-        let goal = continuation.goal_text.clone();
+        let goal = without_turn_note(&continuation.goal_text).to_owned();
         self.run_turn_with(
             state,
             Start::Continue(continuation),
@@ -1169,7 +1171,12 @@ impl Harness {
     ) -> Result<String, HarnessError> {
         let (goal, continuing) = match start {
             Start::New(goal) => (goal, None),
-            Start::Continue(continuation) => (continuation.goal_text.as_str(), Some(continuation)),
+            // The user's words, for routing, recall, and the episode; the saved
+            // message also carries the note it was first sent with.
+            Start::Continue(continuation) => (
+                without_turn_note(&continuation.goal_text),
+                Some(continuation),
+            ),
         };
         let mut output = String::new();
         let mut emit = |event: TurnEvent<'_>| {
@@ -1238,21 +1245,30 @@ impl Harness {
             .memory
             .as_ref()
             .and_then(|memory| memory.recall_note(goal));
-        // Beyond Python: the time the turn started, then what was recalled.
+        // Beyond Python: the time the turn started, then what was recalled, on the
+        // turn's own message rather than the system message, so every request
+        // starts the same and a local server's prompt cache holds (`with_turn_note`).
         let time = time_note(&jiff::ZonedDateTime::now());
-        let mut recall_note = match recall_note {
+        let note = match recall_note {
             Some(recalled) => format!("{time}\n\n{recalled}"),
             None => time,
         };
-        if continuing.is_some() {
-            recall_note = format!("{recall_note}\n\n{CONTINUED_NOTE}");
-        }
-        let recall_note = Some(recall_note);
+        // A new turn's message is saved with its note. A continued turn's message
+        // keeps the note it was sent with, so the history before it stays the
+        // same; the time it continued and `CONTINUED_NOTE` go in a second block on
+        // it in this turn's requests only (`request_goal`), the same at every step.
+        let (noted, continued_note) = match continuing {
+            None => (with_turn_note(goal, &note), None),
+            Some(continuation) => (
+                continuation.goal_text.clone(),
+                Some(format!("{note}\n\n{CONTINUED_NOTE}")),
+            ),
+        };
         // Where this turn begins. Its message is never summarized away nor left out
         // of a request (beyond Python, whose fitting drops it first in a long turn);
         // compaction may reach past it, keeping it verbatim.
         let mut window = TurnWindow {
-            goal_text: goal,
+            goal_text: &noted,
             goal: continuing.map_or(state.messages.len(), |continuation| continuation.open.goal),
             continuation: None,
             retry_at: None,
@@ -1264,7 +1280,7 @@ impl Harness {
         // count against its budget, not again in what this run reports.
         let base_steps = breaker.steps();
         if continuing.is_none() {
-            state.messages.push(message(Role::User, goal));
+            state.messages.push(message(Role::User, &noted));
             state.open_turn = Some(OpenTurn {
                 goal: window.goal,
                 messages: state.messages.len(),
@@ -1330,7 +1346,7 @@ impl Harness {
             // compacted history. Once per step, never nested.
             window.continuation = continuation_start;
             if let Some(compaction) = self
-                .compact_if_needed(state, recall_note.as_deref(), summary, breaker, &mut window)
+                .compact_if_needed(state, summary, breaker, &mut window)
                 .await
             {
                 continuation_start = window.continuation;
@@ -1350,13 +1366,14 @@ impl Harness {
             let estimated;
             let step_budget;
             let mut completion = {
-                let system = self.system_message(recall_note.as_deref());
+                let system = self.system_message();
                 // Under `run --agent`, only what the specialty may call is offered.
                 let tools = self.request_tools();
                 let budget = self.context_budget(&system, &tools);
                 step_budget = budget;
                 // Beyond Python: older results go as stubs once the window fills.
-                let aged = self.request_view(&state.messages, budget);
+                let sent = request_goal(&state.messages, window.goal, continued_note.as_deref());
+                let aged = self.request_view(&sent, budget);
                 self.announce_age(&sid, aged.aged, budget, &mut window);
                 let fitted = fit_pinned(&aged.messages, budget, Some(window.goal));
                 self.announce_trim(&sid, &fitted, budget, &mut window, &mut emit);
@@ -2406,6 +2423,24 @@ fn append_note(result: &mut ToolResult, note: &str) {
         text.push_str("\n\n");
     }
     text.push_str(note);
+}
+
+/// The history as a request sends it: a continued turn's message with a second
+/// `<agent86-context>` block (the time it continued and [`CONTINUED_NOTE`]), in
+/// the request only, so the session keeps what was really sent (beyond Python).
+fn request_goal<'m>(
+    messages: &'m [Message],
+    goal: usize,
+    note: Option<&str>,
+) -> std::borrow::Cow<'m, [Message]> {
+    match note {
+        Some(note) if goal < messages.len() => {
+            let mut sent = messages.to_vec();
+            sent[goal].content = with_turn_note(&sent[goal].content, note);
+            std::borrow::Cow::Owned(sent)
+        }
+        _ => std::borrow::Cow::Borrowed(messages),
+    }
 }
 
 /// Answer, with [`UNRECORDED_RESULT`], every tool call from `from` on that has no

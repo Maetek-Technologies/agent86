@@ -9,8 +9,10 @@
 //!   end (where test runners and logs put what matters) and saying how to see
 //!   the middle.
 //! - [`aged_view`]: once a request passes [`AGE_START_SHARE`] of the budget, tool
-//!   results older than the newest [`RECENT_SHARE`] of it are sent as short stubs.
-//!   The session and the trace keep them whole; only the request is shortened.
+//!   results older than the newest [`RECENT_SHARE`] of it are sent as short stubs,
+//!   the line moving in steps of [`AGE_STEP_SHARE`] so a prompt cache keeps its
+//!   prefix between them. The session and the trace keep them whole; only the
+//!   request is shortened.
 //! - [`Calibration`]: the input tokens each response reports, against what the
 //!   estimate said, per model; a model whose tokenizer counts more than the
 //!   estimate gets a proportionally smaller share of the window for everything a
@@ -36,6 +38,12 @@ pub const AGE_START_SHARE: u64 = 2;
 
 /// The newest tool results, up to one in N of the budget, are never aged.
 pub const RECENT_SHARE: u64 = 3;
+
+/// The aging line moves in steps of one in N of the budget, so the aged set
+/// changes in batches rather than every step (see [`aged_view`]). Right after a
+/// batch, the newest results kept whole may be as little as a sixth of the
+/// budget (a third, less one step).
+pub const AGE_STEP_SHARE: u64 = 6;
 
 /// A result no longer than this (characters) is kept whole, however old.
 pub const STUB_THRESHOLD_CHARS: usize = 1_200;
@@ -137,10 +145,19 @@ pub struct Aged {
 
 /// `messages` as a request should carry them under a conversation budget of
 /// `budget` tokens: unchanged while their estimate is under [`AGE_START_SHARE`]
-/// of it; past that, every tool result longer than [`STUB_THRESHOLD_CHARS`] and
-/// older than the newest [`RECENT_SHARE`] of the budget's worth of results is a
-/// [`stub`]. The results of the latest step are never aged, whatever their size.
-/// Indices are kept, so a pinned index still points at the same message.
+/// of it; past that, every tool result longer than [`STUB_THRESHOLD_CHARS`] that
+/// starts before the aging line is a [`stub`]. The results of the latest step are
+/// never aged, whatever their size. Indices are kept, so a pinned index still
+/// points at the same message.
+///
+/// The line is where the newest [`RECENT_SHARE`] of the budget's worth of results
+/// begins, moved forward to the next multiple of [`AGE_STEP_SHARE`] of the budget,
+/// counted from the oldest result. Positions counted that way do not change as
+/// steps add results, so the aged set stays the same until the results have grown
+/// by a whole step, and then a batch ages at once. A line that moved with every
+/// step aged one more result each time, deep in the history, and a provider's
+/// prompt cache (a local server's especially) lost everything after it: 65
+/// seconds a step at 125k tokens, against 2 for a step that aged nothing.
 pub fn aged_view(messages: &[Message], budget: u64) -> Aged {
     let unchanged = || Aged {
         messages: messages.to_vec(),
@@ -154,23 +171,31 @@ pub fn aged_view(messages: &[Message], budget: u64) -> Aged {
         .iter()
         .rposition(|message| message.role == Role::Assistant)
         .map_or(0, |index| index + 1);
+    let tokens = |message: &Message| count_tokens(std::slice::from_ref(message));
+    let total: u64 = messages
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .map(tokens)
+        .sum();
     let recent = budget / RECENT_SHARE;
-    let mut seen = 0;
+    if total <= recent {
+        return unchanged();
+    }
+    let step = (budget / AGE_STEP_SHARE).max(1);
+    let line = (total - recent).div_ceil(step) * step;
+    let mut start = 0;
     let mut out = messages.to_vec();
     let mut aged = 0;
-    for index in (0..messages.len()).rev() {
-        let message = &messages[index];
+    for (index, message) in messages.iter().enumerate() {
         if message.role != Role::Tool {
             continue;
         }
-        seen += count_tokens(std::slice::from_ref(message));
-        if index >= latest || seen <= recent {
-            continue;
-        }
-        if message.content.chars().count() > STUB_THRESHOLD_CHARS {
+        if start < line && index < latest && message.content.chars().count() > STUB_THRESHOLD_CHARS
+        {
             out[index].content = stub(&message.content);
             aged += 1;
         }
+        start += tokens(message);
     }
     if aged == 0 {
         return unchanged();
@@ -342,10 +367,46 @@ mod tests {
         assert_eq!(aged.messages[7].content, big);
         assert_eq!(aged.messages.len(), messages.len());
 
-        // With a recent share that reaches the one before, only the oldest ages.
-        assert_eq!(aged_view(&messages, 6_000).aged, 1);
+        // The newest third of a 6,000-token budget reaches the one before, but the
+        // line moves in steps of a sixth (1,000 tokens), so it ages too.
+        assert_eq!(aged_view(&messages, 6_000).aged, 2);
         // Under half the budget, nothing changes.
         assert_eq!(aged_view(&messages, 7_000).aged, 0);
+    }
+
+    #[test]
+    fn aging_moves_in_batches_so_requests_keep_their_prefix() {
+        // A turn adding one 450-token result a step under a 12,000-token budget:
+        // aging starts past 6,000 tokens, keeps the newest 4,000 whole, and its
+        // line moves in steps of 2,000 tokens, four or five results' worth.
+        let result = "r".repeat(1_800);
+        let budget = 12_000;
+        let mut messages = vec![message(Role::User, "goal")];
+        let mut previous: Option<Aged> = None;
+        let mut breaks = Vec::new();
+        for step in 0..60 {
+            messages.push(message(Role::Assistant, ""));
+            messages.push(message(Role::Tool, &result));
+            let view = aged_view(&messages, budget);
+            if let Some(previous) = &previous {
+                // The new request shares the whole last one as its prefix, unless
+                // the aged set changed.
+                let kept = view.messages.starts_with(&previous.messages);
+                assert_eq!(kept, view.aged == previous.aged, "step {step}");
+                if !kept {
+                    breaks.push((step, view.aged - previous.aged));
+                }
+            }
+            previous = Some(view);
+        }
+        // 27,000 tokens of results, aging from the 14th step: a batch every four
+        // or five steps, four or five results at a time, not one every step.
+        assert!(breaks.len() >= 9, "{breaks:?}");
+        assert!(breaks.len() <= 11, "{breaks:?}");
+        for pair in breaks.windows(2) {
+            assert!(pair[1].0 - pair[0].0 >= 4, "{breaks:?}");
+            assert!(pair[1].1 >= 4, "{breaks:?}");
+        }
     }
 
     #[test]
