@@ -3,3 +3,6 @@
 .DS_Store
 .idea/
 .vscode/
+
+# Local research notes, not for the repository
+/docs/claude-code-comparison.md

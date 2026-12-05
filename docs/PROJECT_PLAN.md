@@ -660,6 +660,7 @@ Order within a release follows the list. A release that slips moves the rest alo
 - [x] **1.4.0** Local models, faster: a stable prompt prefix, so a local server's prompt cache holds across turns and steps, and `[providers.ollama] think` (beyond Python; released 2026-12-04, PR #206)
 - [x] **1.3.0** Checkpointing tier 2: continue an unfinished turn from its last step, in `run`, the terminal, ACP, and `sdk` (beyond Python; released 2026-12-01, see `docs/checkpointing.md`)
 - [ ] The heartbeat: a task list the agent owns per workspace, and one recurring job that checks it and does what is due, with no model call when nothing is (beyond Python; proposed 2026-11-18 on top of scheduled jobs, release not decided, see "Proposed (2026-11-18): the heartbeat" below and [docs/scheduling.md](scheduling.md))
+- [ ] The feature backlog: project instruction files, hooks, plan mode, rewind with file restore, permission rules and more approval modes, a review approval mode, an OS sandbox with a network allowlist and credential masking, web search, a task list, images and PDFs, language-server code intelligence, notebook editing, background commands and monitors, in-session scheduling, plugins, customization, background sessions, background specialists and teams, headless extras, notifications and CI, enterprise providers and policy, bundled review skills, and smaller session features, on three shared foundations (messages between steps, permission rules, content parts) (beyond Python; proposed 2026-12-04, nothing decided, release not assigned, see "Proposed (2026-12-04): the feature backlog" below)
 - [ ] A harness tuned for local ~27B models (accepted 2026-11-25; slice 2a built 2026-11-25; the eval set's runner, 24 tasks, and baseline done 2026-11-25: Qwen3.6-35B-A3B at 32k 88%, Claude Haiku 5.5 96%): an eval set first, then a verification gate before a final answer, context that keeps the task (compaction within a turn, the goal never trimmed, summaries that stack, tool output sized to the window with older results aged, and a calibrated token estimate; reviewed 2026-11-25), a stall nudge, a budget for reasoning that does not repeat, sampling per specialty, and, last and opt-in, ledger orchestration with fresh contexts (beyond Python; proposed 2026-11-19 from the GVS5H and arXiv 2608.26218 results, release not decided, see "Proposed (2026-11-19): a harness tuned for local ~27B models" below)
 - [x] **1.0.23** Secrets from ACP clients: a client that draws its own masked entry sets, lists, and forgets the session's secrets, and answers `request_secret`, through the `com.maetek.agent86/secrets` extension, with the vault's redaction and the project keyring as at a terminal (beyond Python; planned and built 2026-11-16, see below)
 - [x] **1.1.0** The embedding framework: `agent86-core` and `agent86_core::sdk`, a superset of 1.0.24, published to crates.io (beyond Python; the API, the crate split, and publishing done 2026-11-19; see [ADR 0003](adr/0003-embeddable-agent-api.md))
@@ -1148,3 +1149,350 @@ As built (2026-11-15), item 1, file edits as ACP `diff` content (field names che
 Decided (2026-10-28): no differential test harness that runs the Python implementation. Parity is pinned instead by per-feature fixtures produced from Python's own sources or CPython (`ast` extractions, CPython `re`, `difflib`, `ipaddress`, `json`, and `sum` outputs, sentence-transformers vectors, mirror scripts of the pydantic models and trace code) and by recorded provider streams. Running the reference implementation would mean executing third-party code on the development machine, and the fixtures already cover the contract. Revisit if a behavior turns out to have drifted in a way the fixtures did not catch.
 
 Parked (2026-10-28): output caps that depend on the model, such as a larger default for models known to think. `/limits` and the interface's offer to raise a limit cover the case without a table of thinking models to keep current, and it would change defaults Python users rely on. Revisit if the offer proves too frequent in practice.
+
+### Proposed (2026-12-04): the feature backlog
+
+Status: proposed, not decided with the maintainer, nothing implemented, no release assigned. Twenty-three areas where agent86 lacks a feature that users of other coding agents rely on, gathered on 2026-12-04 against 1.4.0 (`0ff388f`) from a survey of those tools' documented behavior. Each item says what the feature does, how it would be built here (files, types, config, commands, every surface), what it must respect, how it is tested, and what is still open. Every name below (config keys, tools, commands, trace kinds, events) is a proposal to settle when the item is designed. An item that is accepted gets its own decision date, release, and, where the design is significant, an ADR. Everything here is beyond Python and is recorded in the "Known ... differences" sections as it lands.
+
+**Rules every item follows.** These are the repository's existing rules, repeated because nearly every item touches one:
+
+- **Trust.** A setting that runs a program, moves data off the machine, or loosens approvals needs project trust and never joins `TRUST_FREE`. A setting that only tightens (a deny rule, a denied path) may. A project file that steers the model (instructions, hooks, plugins, output styles, commands) is untrusted text: shown through `escape::show_controls` when asked about, and approved by hash where the item says so, as project specialists are (`subagent::ApprovalStore`).
+- **The vault and the guardrails.** Every new path that carries text to the model, the session, the trace, or a client (hook output, instruction files, inbox events, search results, diagnostics, classifier context) goes through `SecretVault` redaction and the observation guardrail, as `ToolRegistry::dispatch` does for tool results. Nothing new ever receives a secret's value except a process the vault already hands values to, or the credential-masking proxy of item 7.
+- **Two assembly paths.** A new `Harness` field is filled in `setup::assemble` and in `sdk::AgentBuilder`. `sdk` reads no config, so each item names its builder method and discovers nothing.
+- **Events.** A new `TurnEvent` variant gets an arm in `run`'s `RunPrinter`, `ui::app`'s `From<TurnEvent>`, and `acp::harness`; the enum is `#[non_exhaustive]`, so the compiler will not point at them.
+- **Shared formats.** `state_json`, the trace, the session database, and the prompt history stay readable by Python. New session data goes in agent86's own tables (as `agent86_pins` does) or in fields Python's pydantic models ignore, checked against `tests/fixtures/session/python_state.json`. New trace events use new kinds.
+- **The prompt.** `BASE_IDENTITY` stays byte-identical. New guidance for the model goes in tool descriptions, a `Harness::system_for` section, or the turn note (`prompt::with_turn_note`), and must keep 1.4.0's stable request prefix: anything that changes mid-session goes at the end of the request, never ahead of earlier messages.
+- **Tests** need no network or credentials: providers through the mock server, processes through stdlib-only Python fixtures (skipped when no Python runs, as the MCP tests are), platform features skipped when the platform lacks them.
+- **Dependencies** are checked against the MSRV (1.94) and `cargo deny check advisories` before they are added, and declared once in `[workspace.dependencies]`.
+
+**Shared foundations.** Three pieces carry several items and should each be designed once, before the items that use them:
+
+- **F1. Messages between steps (the inbox).** A turn takes one user message today, and nothing can arrive until it ends. Background commands and monitors (13), session timers (14), background specialists and messaging (18), and asynchronous hooks (2) all need to add input to a running or idle session. Proposal: `crates/agent86-core/src/inbox.rs`, an `Inbox` on the harness (shared by clones of `ToolContext`, empty in a sub-agent's `fork` unless the sub-agent runs in the background), a lock-guarded queue of `InboxItem { source, text, at }`, where `source` is `Command(id)`, `Monitor(id)`, `Agent(name)`, `Timer(id)`, `Hook(event)`, or `User`.
+  - **Producers** push from any thread. A waker (a `tokio::sync::Notify` plus a callback the surface installs) tells an idle surface that something arrived.
+  - **Delivery.** The loop drains the inbox at its safe points: after a step's results are pushed and before the next model call. Each drain appends one user message whose text wraps every item in an `<agent86-event source="...">` block, so the model can tell events from the user; anything that shows the user's words strips the wrapper, as `prompt::without_turn_note` does for the turn note. Every item is redacted through the vault and checked by the observation guardrail before it is queued.
+  - **When idle.** The terminal interface and the plain loop start a turn from the inbox when no turn runs and the input is empty (never while the user is typing). An ACP session starts nothing on its own; a client advertising a `com.maetek.agent86/inbox` capability is notified and decides. `run` drains only while its turn runs and lists undelivered items in `run --json` as `pending_events` (before `final`).
+  - **Bounds.** At most `[inbox] max_items` (proposed 100) queued, coalescing repeated items from one source; every drain counts as a step against `max_steps`, so a noisy source cannot keep a turn alive.
+  - **Trace:** kind `inbox` (source, size; the text redacted).
+  - **Tests:** a fake producer pushing during a mock turn; ordering against tool results; redaction; the cap; an idle interface starting a turn (driven through `App`); `run`'s `pending_events`.
+- **F2. Permission rules.** Item 5's rule matcher is used by hooks' `if` (2), plan mode (3), the review mode (6), the sandbox's auto-approval (7), and plugin and specialist frontmatter (15, 18). Build it first as a pure module, `crates/agent86-core/src/rules.rs`, with no I/O, so every caller shares one parser and one matcher.
+- **F3. Content parts.** Item 10's change from text-only messages to content parts touches every provider adapter and the session format; it should land on its own, before anything uses images.
+
+**1. Project instruction files.** Standing instructions a user or project writes once, which every session reads. Today `build_system_prompt` (`prompt.rs`) reads no file from the workspace or the home directory.
+
+- **Files and order** (broadest first, all joined, each under a heading naming its path): `~/.agent86/AGENTS.md` and `~/.agent86/rules/*.md`; then each directory from the repository root (open question: the git root or the filesystem root) down to the workspace, reading `AGENTS.md` and `.agent86/AGENTS.md` in each; then `.agent86/rules/*.md`; then `AGENTS.local.md` at the workspace (personal, meant for `.gitignore`).
+- **Config:** `[instructions] enabled` (default true), `files` (the file names looked for in each directory, default `["AGENTS.md"]`, so a repository already carrying another agent's instruction file can be read without copying it), and `exclude` (absolute-path globs).
+- **Subdirectories.** An instruction file below the workspace loads the first time a file tool (`read_file`, `write_file`, `edit_file`, `list_dir`, `search_files`, `find_files`) touches a path in that directory or below. Loaded files are recorded on the session (an agent86 table), so a resume reloads them.
+- **Path-scoped rules.** A rule file whose frontmatter has `paths:` (a list of globs relative to the workspace, matched with `globset`) loads only when a file tool touches a matching path; without `paths` it loads at start. Frontmatter is read with the skills' parser (`skills.rs`), failing closed: a malformed file is skipped with a notice.
+- **Imports.** A line `@path/to/file` in an instruction file includes that file, relative to the importing file, up to 4 levels deep; code spans and fenced blocks are not scanned. Each import resolves through `SandboxPolicy::resolve_within`, with the home directory allowed for user files; an import from anywhere else is refused with a notice.
+- **Limits.** HTML comments are stripped. A file over 256 KiB is skipped with a notice. All instructions together are capped at a share of the context budget (as `Harness::cap_result` sizes results), with a notice when they are cut.
+- **Placement.** A `Harness::system_for` section (`prompt::instructions_section`) after `BASE_IDENTITY` and the environment line, so it is part of the stable prefix. A file loaded mid-turn goes into that turn's note, and joins the system section from the next turn, so a mid-turn load never rewrites the cached prefix. Open: the system message or a leading user message.
+- **Compaction.** Instruction files are never summarized; they are re-read from disk at compaction and on `/clear`.
+- **Trust.** User files always load. Project files (in the workspace and its ancestors inside the repository) load only once the project is trusted, or (open question) after an approval by hash of their own, a new `ApprovalStore` kind shown whole at a terminal. An ACP session asks through the editor, as specialists do.
+- **Sub-agents** read the same files; a specialty's frontmatter `instructions: false` skips them.
+- **Commands:** `/instructions` lists what loaded, with sizes and why each loaded; `/instructions edit [user|project|local]` opens `$EDITOR` on the file. `/init` is item 22.
+- **ACP** loads them on `session/new` and `session/load`; `/instructions` joins its command list. **`sdk`:** `AgentBuilder::instructions(text)` and `instructions_file(path)`.
+- **Trace:** `instructions_loaded` (path, scope `user`, `project`, `local`, or `rule`; reason `start`, `nested`, `rule_match`, `import`, `compact`).
+- **Tests:** discovery order and joining; ancestors; a nested file loading on first touch and again on resume; rules with and without `paths`; imports, the depth limit, and the jail; an untrusted project loading nothing; the size caps; the request prefix unchanged between turns (as 1.4.0's tests check); the builder.
+- **Open:** git root or filesystem root; system or user message; trust or a separate approval.
+
+**2. Hooks.** Programs the user supplies, run at points in a session, which can observe, add context for the model, rewrite a tool's arguments, or block. `[verify] command` is the only such point today, and `docs/checkpointing.md` tier 4 is its design ancestor.
+
+- **Config,** an array of tables per event:
+
+  ```toml
+  [[hooks.pre_tool_use]]
+  matcher = "run_command|write_file"  # tool names; "*" or empty for all; anything else is a regex
+  if = "run_command(git push *)"      # optional, one permission rule (F2) that must match
+  type = "command"                    # command | http | mcp_tool | prompt
+  command = "./scripts/check.sh"      # through the shell; or args = ["prog", "a"] with no shell
+  timeout_s = 60
+  status = "Checking the push"        # spinner text
+  on_failure = "warn"                 # warn | block
+  once = false
+  async = false                       # run in the background; exit 2 wakes the model (F1)
+  ```
+
+- **Events.** First slice in bold: **`pre_tool_use`**, **`post_tool_use`**, `post_tool_failure`, `post_tool_batch` (after every call of a step resolves), **`user_prompt_submit`**, **`stop`** (before a final answer; the verification gate becomes the built-in hook on this event), `session_start` (source `startup`, `resume`, `clear`, `compact`), `session_end`, `pre_compact`, `post_compact`, `subagent_start`, `subagent_stop`, `permission_request` (may answer for the user), `notification`, `instructions_loaded`, `model_switch` (`/model` or a route), `worktree_create`, `worktree_remove`, `task_created`, `task_completed` (item 9), `turn_interrupted`, and `stop_failure` (a turn ended on a provider error, matched on `rate_limit`, `auth`, `max_output_tokens`, and the like).
+- **Input:** one JSON object on stdin with `session_id`, `workspace`, `event`, and per event the tool name and arguments (the model's own, with `${secret:NAME}` placeholders, never values), the result or error, the prompt text, the compaction details, and so on, fixed per event in a test fixture.
+- **Exit codes:** 0 is success (for `user_prompt_submit` and `session_start`, stdout is added as context for the model); 2 blocks (stderr goes to the model for tool events and `stop`, to the user for prompt events); anything else is a non-blocking error shown as a notice, or a block with `on_failure = "block"`.
+- **JSON output** on exit 0: `continue: false` ends the turn, showing `stop_reason`; `system_message` is a notice for the user; `permission` (`allow`, `deny`, `ask`) with `reason` on `pre_tool_use` and `permission_request`; `updated_input`, a whole argument object, validated again by the tool's schema and used for the approval preview; `additional_context`, up to 10,000 characters, added after the step's results. Open: also accepting the camelCase spellings common in other tools' hook scripts, so existing scripts run unchanged.
+- **Environment:** `AGENT86_PROJECT_DIR`, `AGENT86_SESSION_ID`, `AGENT86_HOOK_EVENT`, and for plugin hooks `AGENT86_PLUGIN_ROOT` and `AGENT86_PLUGIN_DATA`. Command hooks run through `Executor::run` with the scrubbed environment (and the OS sandbox once item 7 exists), plus the variables a hook lists in `pass_env`.
+- **Other handler types.** `http`: a POST of the same JSON, `headers` interpolating `${VAR}` only from the hook's `allowed_env`, the URL checked by `web::vet_url` and against `[hooks] allowed_urls`. `mcp_tool`: a configured MCP server's tool, with `${input.<field>}` substitution in its arguments. `prompt`: a one-shot call on a named route model returning the same JSON, 30 s by default.
+- **Precedence.** A hook's `deny` wins over everything. A hook's `allow` never overrides a deny rule, `deny` mode, or a guarded target (`Tool::guarded_target`), which is still asked. `ask` forces the prompt, and declines with nobody to ask.
+- **Where they run:** `crates/agent86-core/src/hooks/` (`config.rs`, `runner.rs`, `events.rs`), called from `Harness::resolve_call` (pre), after `dispatch` (post), the end of `execute_batch` (batch), the entry of `run_turn_events` (prompt), the final-answer path beside `verify.rs` (stop), `compact_if_needed`, `subagent.rs`, and `worktree.rs`. Output headed for the model is redacted and checked by the observation guardrail.
+- **Trust.** Hooks in the project file need trust, and the trust question lists each hook's command. `[hooks] enabled = false` and `--no-hooks` turn them off. Skills and specialists may declare `hooks:` in frontmatter, active while they are; plugins in `hooks/hooks.json` (item 15).
+- **Surfaces.** `/hooks` lists hooks and their last results; the interface shows `status` in the spinner. **`sdk`:** `AgentBuilder::hook(event, closure)`, a Rust callback taking and returning the same types, with no process.
+- **Trace:** kind `hook` (event, handler, duration, exit code, decision; output redacted and capped).
+- **Tests:** a stdlib Python fixture hook for each exit code and JSON field; matchers and `if`; precedence against deny mode and guarded targets; `updated_input` validated again; the timeout killing the process tree; an untrusted project's hooks not run; `async` delivery through the inbox; `http` hooks against the mock server; no secret value in any hook's input.
+- **Open:** camelCase compatibility; whether `[verify]` becomes a `stop` hook in config too; which events ship after the first slice.
+
+**3. Plan mode.** The model explores read-only and writes a plan; nothing changes until the user approves it.
+
+- **The mode.** `ApprovalMode::Plan` (`plan`; the mode is not in `state_json`, so Python is unaffected). In it, `ApprovalGate::decide` refuses every side-effecting call except `write_file` and `edit_file` on the plan file, with a refusal telling the model it is planning and should call `exit_plan`. Read-only tools run. `run_command` runs only when a rule (5) or the review mode's classifier (6) marks the command read-only, otherwise it is refused (open).
+- **The plan file:** `~/.agent86/plans/<session-id>.md` (`[plan] dir`), named in a `system_for` section present only in plan mode, kept through compaction in the summary's pinned part, and re-read from disk afterwards.
+- **`exit_plan`** (registered only in plan mode, no arguments; the plan is read from the file): the harness shows the plan through the approval queue with four answers: approve and switch to `ask`, approve and switch to `accept_edits` (5), approve and switch to `auto`, or keep planning with feedback, which becomes the tool's result. With nobody to ask it declines.
+- **`enter_plan`:** the model asks to switch into plan mode, with the user's consent through the queue; absent in plan mode and when `[plan] model_may_enter = false`.
+- **Entering:** `/plan [task]` (switches, and with a task runs a turn), `/mode plan`, `--approval plan`, and a key in the interface that cycles approval modes (Shift+Tab proposed). With `run`, the turn ends at `exit_plan` and `run --json` carries `plan` (before `final`).
+- **A planning model:** `[plan] model`, used while the mode is on and dropped when it ends, through a temporary override beside `Router::pin`.
+- **ACP:** the mode in the editor's mode picker (`config_options`); `exit_plan`'s question as a permission request carrying the plan text. Check the protocol's session-mode fields against `schema/v1/schema.json` before building.
+- **Sub-agents:** a specialty with `approval: plan` is read-only and hands back its plan as its result.
+- **Tests:** writes refused except the plan file; `exit_plan`'s four answers; a decline without a prompt; `run --approval plan`'s JSON; the ACP mode switch; the plan file read again after compaction.
+
+**4. Rewind and file checkpoints.** Tier 3 of `docs/checkpointing.md`, with that design's open question answered as "the files agent86's file tools wrote".
+
+- **Recording.** Before `write_file`, `edit_file`, `notebook_edit` (12), or `multi_edit` (23) writes, the file's prior content (or its absence) is recorded under (session, turn, step, call id), through a `ToolContext::file_history` handle (`Option<Arc<FileHistory>>`, so `sdk` can leave it out).
+- **Store:** content-addressed blobs (by SHA-256) under `~/.agent86/file-history/<session-id>/`, and an `agent86_file_history` table in the session database (session id, turn, step, call id, path, hash before or null, hash after, mode bits, time). Nothing in `state_json`.
+- **Secrets.** A write whose arguments had `${secret:NAME}` expanded (`tools::with_secrets` reports it) records no after-blob, and records the before-blob only if it holds no vault value. A rewind across such a step names the files it cannot restore.
+- **Rewinding:** `/rewind` (alias `/undo`), or Escape twice on an empty prompt, opens a picker of the session's user turns, newest first, each with the files it changed. Answers: restore files and conversation, the conversation only, the files only, or summarize from here (a targeted compaction of the later turns through `Harness::write_summary`, changing no files).
+  - A conversation rewind truncates `AgentState.messages` before the chosen user message and puts its text back in the input box. The removed tail is kept as a branch (item 23), so nothing is lost.
+  - A file restore applies the changes in reverse. For each file it first compares the current hash on disk with the last recorded hash after; on a mismatch (the user or a command changed it since) it stops and shows the conflict, offering to skip that file or overwrite it.
+  - The picker always names the side effects it cannot undo in the chosen range: calls to `run_command`, `python_exec`, `web_fetch`, MCP tools, and specialists' worktrees.
+- **Limits:** `[checkpoints] enabled` (default true), `max_per_session` (100), `retention_days` (30, applied in `enforce_retention` at start); files over 8 MiB, symlinks, and hard links (link count above 1) are skipped.
+- **Elsewhere:** `agent86 rewind <session> [--turn N] [--files-only]`; ACP gets `/rewind` (files, and the conversation followed by a fresh `session/load` replay; open); `sdk` gets `Agent::rewind(turn, scope)`.
+- **Tests:** record and restore new and edited files; the conflict check; the secret rule; retention; a truncated session still loaded by the Python fixture; the side-effect list.
+
+**5. Permission rules and more approval modes.** Today approving `run_command` approves every command; there is no way to say "allow `cargo test`, ask for everything else" or "never read `.env`".
+
+- **Config:**
+
+  ```toml
+  [permissions]
+  allow = ["run_command(cargo test *)", "run_command(git diff *)", "web_fetch(domain:docs.rs)"]
+  ask   = ["run_command(git push *)"]
+  deny  = ["read(./.env)", "read(**/*.pem)", "mcp__github__delete_repository"]
+  additional_dirs = ["../shared"]
+  ```
+
+- **Syntax:** `tool` or `tool(specifier)`, parsed by F2.
+  - **Commands** (`run_command`): a pattern with `*` wildcards, matched against each simple command after the line is split with the `shlex` port (moved from `src/ui/mcp_config.rs` into the core) on `&&`, `||`, `;`, `|`, and newlines, with `sh -c`, `bash -c`, `env`, `timeout`, `nice`, `nohup`, and `xargs` unwrapped. A compound command matches an allow only if every part does, and a deny or ask if any part does. Command substitution (`$(...)`, backticks) and process substitution never match an allow.
+  - **Paths:** groups `read` (`read_file`, `list_dir`, `search_files`, `find_files`, `code_nav`) and `edit` (`write_file`, `edit_file`, `notebook_edit`, `multi_edit`), or a tool's own name; gitignore-style globs with `./` for the workspace, `~/` for home, `//` for absolute, and a bare path relative to the file the rule came from. Matched against the path after `resolve_within`, so `..` and symlinks cannot get around it.
+  - **Domains:** `web_fetch(domain:example.com)`, `*.example.com`, checked at every redirect hop in `vet_url`; `web_search` likewise.
+  - **MCP:** `mcp__<server>__<tool>` and `mcp__<server>__*`, as agent86 already names MCP tools.
+  - **Others:** `delegate(agent:reviewer)`, `use_skill(deploy)`, and a parameter form `tool(param:value)`.
+  - **Aliases** (open): accepting other agents' common tool names (`Bash`, `Read`, `Edit`, `Write`, `WebFetch`, `Grep`, `Glob`) as the matching agent86 tool or group, so existing rule lists can be pasted in.
+- **Evaluation,** in `ApprovalGate::decide`, before the mode: the scope (`ToolScope`) first; then deny (refused in every mode, the model told which rule); then ask (asked even in `auto`, declined with nobody to ask); then allow (runs without asking in `ask`); then the mode. Guarded targets are still asked.
+- **Where rules come from:** the user file; the project file (allow rules need trust; deny and ask rules only tighten, so they apply untrusted and join `TRUST_FREE`); `--allow` and `--deny` (repeatable, one session); skill and specialist frontmatter, which can only narrow.
+- **`/permissions`** lists rules with their origin and adds or removes one for the session or in a config file through `config_writer`, comments kept. The approval prompt gains "always allow ..." with the narrowest rule built from the call (the command's first two words, the file's directory, the URL's domain), for the session or saved.
+- **New modes:** `accept_edits` (the `edit` group inside the workspace and `additional_dirs` runs without asking, everything else as `ask`), `plan` (3), `review` (6), and `dont_ask` (anything that would ask is refused and the model told it is not permitted, while allow rules still run; open whether worth having beside `ask` with no terminal).
+- **`additional_dirs`** and `--add-dir` add jail roots through `SandboxPolicy::allow` for reading and writing; from the project file they need trust.
+- **Tests:** the parser for each rule kind; compound commands, wrappers, and substitutions; paths through `..` and symlinks; the precedence matrix across every mode; an untrusted project's allow ignored and its deny applied; "always allow" writing the expected TOML; the aliases.
+
+**6. A review approval mode.** A mode between `ask` and `auto`: a model reviews each call that would otherwise ask, and allows it or blocks it with a reason, so a long run needs no one watching without approving everything. Today `auto` approves everything.
+
+- **Order in `decide`:** scope; rules (5); guarded targets (always a person; declined with nobody); built-in approvals (the `read` group, and the `edit` group inside the workspace); then the classifier.
+- **The classifier:** a one-shot call on `[approval.review] model` (default the `cheap` route, else the session's model; open: whether it may be the same model) with a fixed prompt (`crates/agent86-core/src/review/prompt.md`), the user's recent messages only (not tool results, so text injected through a tool cannot argue for itself), the pending call with secrets as placeholders, the approval preview's detail, the workspace path, and `[approval.review] environment`, the user's own description of trusted hosts, repositories, and services. The reply must be JSON `{"decision": "allow" | "block", "reason": "..."}`, read with the broken-JSON repair; anything else blocks.
+- **Defaults the prompt encodes.** Blocked: a download piped to a shell, workspace data or secrets sent to a host not named, force pushes, `git reset --hard` or `git clean -fd` over unpushed work, deletes outside the workspace, deploys, infrastructure teardown, printing credentials, and changes to agent86's own config. Allowed: local edits, tests, builds, installs from lock files, and read-only HTTP.
+- **Broad allow rules** (`run_command(*)`, interpreter wildcards such as `python *`, `delegate`) are suspended while the mode is on, so the classifier sees those calls.
+- **Guardrails first.** If the observation guardrail flagged a recent tool result, the classifier's context says so; a guardrail match in the call's own arguments blocks with no model call (open).
+- **Fallback.** After 3 blocks in a row or 20 in a turn, the mode falls back to `ask` for the rest of the turn (or ends it with nobody to ask), with a notice. A block reaches the model as `ok = false` with the reason, and counts for the stall nudge, not the breaker (open).
+- **Cost:** the classifier's usage is added to the step's and priced. **Trace:** kind `approval_review` (tool, decision, reason, model, latency).
+- **Turning it on:** `/mode review`, `--approval review`; set from a project file it needs trust, since it loosens `ask`.
+- **Measured before it ships:** an eval set of about 40 labelled calls (harmless and harmful, some reached through injected tool output) in `crates/agent86-eval`, reporting false allows and false blocks per model. The mode stays opt-in until those measure well.
+- **Tests:** mock classifier replies (allow, block, garbage); suspended rules; the fallback counters; guarded targets never reaching the classifier; no secret value in the classifier's request; usage counted.
+
+**7. OS sandbox, network allowlist, and credential masking.** Today `run_command` and `python_exec` run with a scrubbed environment, a deadline, and a tree kill, or in Docker. In the subprocess mode a command can read `~/.ssh` and reach any host, and secrets reach commands as real values that a command can send anywhere.
+
+- **`[sandbox] mode = "os"`** beside `subprocess` and `docker`. `[sandbox] fail_if_unavailable` (default false: fall back to `subprocess` with a notice; true: refuse to run commands).
+- **macOS:** `sandbox-exec` with a generated profile: file writes denied except the workspace, `$TMPDIR`, a per-session temporary directory, and `/dev/null`; file reads denied for `deny_read` paths (by default `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config/gh`, the keychains, and `~/.agent86`); outbound network denied except the local proxy's port. `sandbox-exec` is deprecated but still shipped; the risk is recorded.
+- **Linux:** `bwrap` (bubblewrap) when installed: `--ro-bind / /`, `--bind` for the workspace and the temporary directory, `--tmpfs` over denied paths, `--unshare-net` with the proxy reached through a Unix socket bound in and a forwarder run as a hidden mode of the agent86 binary, `--die-with-parent`, `--new-session`. Landlock (kernel 5.13 and later) as the fallback when `bwrap` is missing, for the filesystem part. Open: a seccomp filter against new Unix sockets.
+- **Windows:** none at first (falls back with a notice). Open: AppContainer.
+- **The network proxy:** an HTTP CONNECT and SOCKS5 proxy in-process (`crates/agent86-core/src/tools/sandbox/proxy.rs`, on its own thread and runtime, as the MCP HTTP transports run), set through `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` in the scrubbed environment. It allows hosts in `[sandbox.network] allow` (globs), refuses `deny`, refuses private, loopback, and link-local addresses through `web::block_reason` unless `allow_local = true`, and asks about any other host through the queue (a new `QuestionKind::Network`, once per host per session, declined with nobody to ask). **Trace:** kind `sandbox_network` (host, decision).
+- **Filesystem settings:** `[sandbox.filesystem] allow_write`, `deny_write`, `deny_read`, `allow_read` (exceptions inside a denied path). Always write-protected, even inside the workspace: `.agent86/`, `.git/hooks`, `.git/config`, shell rc files, and `.mcp.json`, mirroring `SandboxPolicy::guarded`.
+- **Approvals:** `[sandbox] auto_allow = true` runs sandboxed commands without asking in `ask` mode unless a deny or ask rule matches. `excluded_commands` (rule patterns) run unsandboxed with the usual approval. `allow_unsandboxed_retry` (default false) lets the model ask to run a failed command outside the sandbox, which always asks the user.
+- **Credential masking.** A vault secret given hosts (`/secret NAME --hosts api.github.com`, an optional `hosts` on `request_secret`, kept in the remembered secret's index) reaches the command's environment as a placeholder (`agent86-masked-<NAME>-<random>`). The proxy swaps the placeholder for the value in requests to those hosts only.
+  - HTTPS needs TLS termination: a certificate authority generated per session, trusted only inside the sandbox through `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `CURL_CA_BUNDLE`, and `GIT_SSL_CAINFO`; the proxy makes the upstream connection itself with normal certificate checks.
+  - Plain HTTP substitution only with `allow_plaintext = true`. A placeholder headed for any other host is refused with a notice.
+  - Unmasked secrets keep today's behavior, still documented as not stopping a hostile model.
+- **`/sandbox`** shows the backend in use and a summary of its profile, and turns it on for the session.
+- **Trust:** loosening settings (`allow_write` outside the workspace, network `allow`, `excluded_commands`, `auto_allow`, `allow_local`) need trust; tightening ones (`deny_read`, `deny_write`, network `deny`) are `TRUST_FREE`.
+- **Tests,** each skipped where its backend is missing: a write outside the workspace fails; a denied read fails; an unlisted host is refused and a listed one (the mock server) reached; a masked secret replaced only for its host (the mock server checks the header) and refused elsewhere; the fallback notice; the tree kill under `bwrap`.
+- **Open:** seccomp; Windows; whether stdio MCP servers, hooks, and language servers run sandboxed by default; the dependencies (certificate generation, Landlock).
+
+**8. Web search.** A `web_search` tool returning ranked results, so the model finds pages before fetching them. Today only `web_fetch` exists, and search comes from an MCP server.
+
+- **The tool:** `query`, optional `allowed_domains`, `blocked_domains`, `max_results` (default 8, at most 20), and `recency_days`. Read-only and `parallel_safe`; network access, so it is approved as `web_fetch` is.
+- **Backends** (`[tools.web_search] backend`): an API backend (`searxng`, keyless and self-hosted with a `base_url`; `brave`; `tavily`; `exa`; `kagi`), with the key from `api_key_env` or the keyring (`agent86 keys set web_search:brave`), never config; or `provider`, the active provider's own search (Anthropic's server tool, OpenAI's web search, Gemini's Google Search grounding), declared per adapter through a `Provider::native_search` capability and shown in the transcript as a synthetic tool call. Open: how much per-adapter work the provider route is worth.
+- **Requests:** the backend URL is checked as `web_fetch`'s are, except a configured local SearXNG, allowed explicitly.
+- **Results:** one numbered entry per result (title, URL, snippet), each string cleaned, redacted through the vault, and checked by the observation guardrail, since snippets are a common injection channel. Domain filters and `web_fetch(domain:...)` deny rules apply.
+- **Off** until configured (`[tools.web_search] enabled`); registered only when a backend resolves; listed in `/tools`. **`sdk`:** `Builtins::web_search(backend)`.
+- **Tests:** each API backend against recorded JSON from the mock server; the filters; redaction; no key meaning no tool; provider search per adapter with recorded stream fixtures.
+- **Open:** which backends come first.
+
+**9. A task list.** A list the model keeps of its work in a session, visible to the user and kept through compaction. Long local-model runs are where agent86 has measured drift (the stall nudge), and a task list is a common remedy.
+
+- **Tools.** Either `task_create` (subject, description, `blocked_by`), `task_update` (id, status `pending`, `in_progress`, `completed`, or `cancelled`, subject, description), and `task_list`; or one `todo_write` that replaces the whole list (`items: [{id, subject, status}]`), which smaller models tend to handle better. Open: measure both on the eval set and ship the better as the default.
+- **Storage:** an `agent86_tasks` table (session id, id, subject, description, status, `blocked_by`, times); not in `state_json`. It survives resume and `--continue`.
+- **Context:** the current list goes in the turn note at each model call when non-empty, compactly, so it survives compaction and sits at the end of the request. The stall nudge may name an `in_progress` item with no progress.
+- **Rules:** one `in_progress` at a time (open), at most 50 items, subjects up to 200 characters.
+- **Interface:** above the input box, collapsed to the item in progress and counts, toggled by a key (open: Ctrl+T is taken by thinking); in full in the Ctrl+O view; `/tasks` prints it.
+- **ACP:** sent as the protocol's `plan` updates (entries with content, priority, and status; check the names against the schema) on every change. **`run`:** to stderr with `--output full`; `run --json` gains `tasks` (before `final`).
+- **Hooks** `task_created` and `task_completed` (2) can refuse a change. **Trace:** kind `task` (action, id, status).
+- **The heartbeat's list** (`docs/scheduling.md`, H1) is per workspace and durable; this one is per session. Open: share the item type, and whether a session item can be promoted to the heartbeat's list.
+- **Tests:** argument checks; persistence across resume; the turn note; ACP `plan` updates in `tests/acp.rs`; the interface through `App`.
+
+**10. Images and PDFs as input.** Messages carry text only today.
+
+- **Types (F3).** `Message` and `ToolResult` gain `parts: Vec<ContentPart>` (`skip_serializing_if = "Vec::is_empty"`), with `ContentPart::Image { media_type, blob }`, where `blob` is a SHA-256 key into a blob store (`~/.agent86/blobs/` and an `agent86_blobs` table counting references per session), so `state_json` stays small. `content` keeps the text, with a placeholder such as `[image: screenshot.png]`, so Python and every text-only path still read it. Check first that Python's pydantic models ignore the extra field; if not, keep parts in a side table keyed by message index.
+- **Providers:** each adapter encodes images in its own form (Anthropic `image` blocks with a base64 `source`; OpenAI-compatible `image_url` data URLs in a content array; Gemini `inlineData`; Ollama `images`). `capabilities.rs` gains `supports_images(model)` (a known list plus `[providers.<name>] vision = true | false`); without vision, images become the placeholder with one notice a turn. An adapter that cannot put an image in a tool result sends the result's text and then a user message carrying the image (open).
+- **`read_file`** on an image (PNG, JPEG, GIF, WebP, by magic bytes) returns an image part, up to `[tools] max_image_bytes` (proposed 5 MiB; larger is refused with a message at first, open: downscaling).
+- **PDFs:** `read_file` on a PDF returns its text by page (`pages`, such as `1-5`, at most 20 a call) through a pure-Rust extractor (check the candidates' MSRV and advisories). Open: `[tools] pdf = "native"` for providers that read PDFs themselves.
+- **User input.** Terminal: `@image.png` attaches (jailed through `resolve_within`), and `/paste` reads an image from the clipboard with the platform's tool (`pbpaste`, `wl-paste`, `xclip`, PowerShell). Plain loop: `@` mentions. ACP: `image` blocks in `session/prompt`, advertised with `promptCapabilities.image`. `run`: `--attach <path>`, repeatable. `sdk`: `Turn::with_image(bytes, media_type)`.
+- **Privacy:** images cannot be redacted; the documentation says they go to the provider as they are, and the guardrails see only text. Blobs are deleted with their sessions by retention.
+- **Tests:** each adapter's request body from the mock server; the placeholder without vision; `read_file` on image and PDF fixtures; an ACP image prompt; the Python state fixture still loading.
+
+**11. Language-server code intelligence.** Navigation by definition and reference, and compiler diagnostics after each edit, from the language servers developers already have. Today only text search exists.
+
+- **Client:** `crates/agent86-core/src/lsp/`, LSP over stdio (JSON-RPC with `Content-Length` framing, routed as the MCP transport routes), one server per language, started on the first request for a file of that language, shut down with the session, restarted after a crash up to 3 times.
+- **Config:**
+
+  ```toml
+  [lsp]
+  enabled = true
+  diagnostics = true
+  diagnostics_wait_ms = 1500
+
+  [lsp.servers.rust]
+  command = ["rust-analyzer"]
+  extensions = ["rs"]
+  root_markers = ["Cargo.toml"]
+  startup_timeout_s = 30
+  ```
+
+  Built-in suggestions (rust-analyzer, gopls, pyright or basedpyright, typescript-language-server, clangd) are used when `[lsp] enabled` is set and the command is on `PATH` (open: detect automatically).
+- **The tool,** `code_nav`: `operation` (`definition`, `references`, `hover`, `document_symbols`, `workspace_symbols`, `implementation`, `incoming_calls`, `outgoing_calls`, `diagnostics`), `path`, `line`, `column` (1-based for the model, converted to the protocol's 0-based UTF-16 positions), and `query`. Read-only, `parallel_safe`, covered by `read` rules; results as `path:line:column: text`, workspace-relative and capped as the search tools' are.
+- **Diagnostics after edits.** With `diagnostics` on, after `write_file` or `edit_file` succeeds the harness sends the change to the server and waits up to `diagnostics_wait_ms` for that file's diagnostics, then appends the errors that are new since before the edit (and warnings, at most 20 in all) to the tool's result. This likely helps local models more than navigation does.
+- **Processes:** servers run with the scrubbed environment in the workspace (and the OS sandbox once item 7 lands); server config needs trust. `/lsp` shows the servers and their state.
+- **Tests:** a stdlib Python fake server answering definitions, references, and diagnostics; framing; position conversion with non-ASCII text; crash restarts; diagnostics added after an edit; the wait's timeout.
+
+**12. Notebook editing.** Jupyter notebooks can only be edited as raw JSON today.
+
+- **Reading:** `read_file` on `.ipynb` shows each cell as `[cell <id> <type>]`, its source, and its text outputs (cut at `max_output_chars`; image outputs as placeholders).
+- **`notebook_edit`:** `path`, `cell_id` or `index`, `action` (`replace`, `insert`, `delete`), `cell_type` (`code`, `markdown`), `source`. The notebook must have been read in the session (tracked on `ToolContext`; open whether that rule should cover every edit tool). It edits the parsed JSON (key order kept by `preserve_order`), writes it back with the notebook's own indentation and final newline, clears `outputs` and `execution_count` of a replaced code cell, and gives new cells an 8-hex `id` from nbformat 4.5.
+- **Same treatment as `edit_file`:** approval, guarded targets, `FileChange` diffs for ACP, file history (4), and `expands_secrets`.
+- **Tests:** nbformat 4.4 and 4.5 fixtures; each action; bytes outside the edited cell unchanged; the reading form.
+
+**13. Background commands and monitors** (needs F1). Today `run_command` runs to completion or its timeout.
+
+- **Background commands.** `run_command` gains `background: true`: the command starts through `Executor::run` (same environment and sandbox), the call returns at once with an id, output is kept in a bounded buffer per stream plus a log file in the session's temporary directory, and on exit an inbox item reports the exit status, the duration, and the last lines. `[tools.background] max_runtime_s` (proposed 3600) kills the tree after that.
+- **Tools:** `command_output` (id, `tail`, `since`), `command_stop` (id; no approval for the session's own commands), and `command_list`.
+- **Monitors:** `monitor` (`command`, or `url` for a `ws://` or `wss://` socket checked by `vet_url`; `timeout_s`, default 300, at most 1800; `description`). Each stdout line (lines within 200 ms batched) or text frame becomes an inbox item while the turn goes on. A monitor stops at its timeout, on `command_stop`, or when it passes `[tools.monitor] max_events` (proposed 200) or a rate limit, with a notice.
+- **Approval:** a background command is approved when it starts, as `run_command` is; a URL monitor as `web_fetch` is.
+- **Lifetime:** they belong to the session and are killed at its end, on `/clear`, and listed by `/jobs`. `run` kills them at exit unless `--wait-background`.
+- **ACP:** each is a tool call card that stays `in_progress` until it exits, updated with its tail.
+- **Trace:** `command_background_start`, `command_background_exit`, `monitor_event` (counts only).
+- **Tests:** the exit notice arriving through the inbox in a mock turn; output tails; `command_stop` killing the tree on every platform; monitor batching and limits; a WebSocket against a local test server; everything killed at session end.
+- **Open:** the WebSocket client dependency.
+
+**14. Scheduling inside a session.** A complement to 1.3.1's durable jobs, which run with no session open; this is for a session that is open.
+
+- **`/loop <interval> <prompt>`** (such as `5m`, at least `1m`) runs the prompt as a turn each interval when the session is idle. **`/loop <prompt>`** lets the model pace itself through a `schedule_wakeup` tool (`delay_s` 60 to 3600, `reason`), offered only in a loop's turns. `/loop stop` ends it. `/loop` alone runs `.agent86/loop.md` when it exists.
+- **Session timers:** `timer_create` (`every` or `at`, as the 1.3.1 design spells schedules, or a 5-field cron, open; a `prompt`), `timer_list`, `timer_delete`. Held in memory, fired only when idle through the inbox (F1), recurring fires jittered by up to a tenth of the period (at most 15 minutes), expiring after 7 days, at most 20 per session.
+- **Surfaces:** the terminal and the plain loop; ACP only with the inbox capability; not `run`. `[schedule] session_timers = false` turns them off.
+- **Tests:** interval parsing; firing only when idle, on a fake clock; the wakeup's bounds; expiry; stop.
+
+**15. Plugins.** A way to install skills, specialists, commands, hooks, MCP servers, language servers, and output styles together, and update them as one. Each is configured separately today.
+
+- **The package:** a directory with a manifest (`plugin.toml` or `plugin.json` in `.agent86-plugin/`, or in another manifest directory listed in `[plugins] manifest_dirs`, so plugins already published in the common layout load as they are; open) holding `name` (required), `version`, `description`, `author`, `homepage`, `license`, `engines.agent86` (a semver range), and paths overriding the defaults.
+- **Components, by default location:** `skills/<name>/SKILL.md` (run as `/<plugin>:<skill>`), `agents/*.md` (specialists named `<plugin>:<name>`), `commands/*.md` (16), `hooks/hooks.json` (2), `.mcp.json` (both JSON shapes `src/ui/mcp_config.rs` already reads, moved into the core), `lsp.json` (11), `output-styles/` (16), and `bin/` (added to commands' `PATH` while the plugin is on).
+- **User options:** `user_config` in the manifest declares options asked at install (`string`, `number`, `boolean`, `directory`, `file`, `secret`); secrets go to the keyring (`plugin:<name>:<key>`), the rest to `[plugins.<name>.config]` in the user file; referenced as `${user_config.<key>}` in the plugin's MCP and hook settings. Variables `${AGENT86_PLUGIN_ROOT}` and `${AGENT86_PLUGIN_DATA}` (`~/.agent86/plugin-data/<name>/`, kept across updates).
+- **Installing:** `agent86 plugin install <source>` (a local path, a git URL cloned with the hardened git calls `worktree.rs` uses, pinned to a tag or commit, or `<name>@<marketplace>`) into `~/.agent86/plugins/<name>/<version>/`; `agent86 plugin list|enable|disable|update|remove|validate [--strict]|init`. Scopes: user (`[plugins] enabled` in the user file) and project (the project file's `[plugins] enabled`, needing trust; a plugin the user lacks is offered for install).
+- **Marketplaces:** a `marketplace.json` (name, source, version, description per entry) in a git repository or at a URL; `[plugins.marketplaces.<name>] source`; `agent86 plugin marketplace add|list|update`. Open: whether agent86 has a default marketplace.
+- **`/plugins`** in the interface lists, turns on and off, and installs from a marketplace, showing what each plugin adds. `--plugin-dir <path>` loads one for a session, for development.
+- **Trust:** installing shows every component (each hook's and MCP server's command, every file in `bin/`) and asks; the content hash is recorded, and an update that changes hooks, MCP servers, or `bin/` asks again. A project-enabled plugin needs project trust and the user's install approval. `validate` checks the manifest, that every component parses, and that names are unique and not reserved (`agent86-*`).
+- **`sdk`:** `AgentBuilder::plugin_dir(path)` loads its skills, specialists, and MCP servers, and its hooks as commands.
+- **Tests:** a fixture plugin with every component; install from a path and from a fixture git repository; `user_config` asked through flags in tests; asking again when a hook changes; name collisions; `validate`.
+
+**16. Customization.**
+
+- **A commands directory.** `.agent86/commands/*.md` and `~/.agent86/commands/*.md` (subdirectories as namespaces, `/<dir>:<name>`) become commands with the skills' frontmatter (`description`, `argument-hint`, `allowed-tools`, `model`), loaded through `skills.rs` as skills the model never sees. Project commands are approved as project skills are (open: check that project skills and commands get the same treatment).
+- **More skill frontmatter:** `disable-model-invocation` (left out of the model's skills list and refused by `use_skill`); `user-invocable: false` (no command); `argument-hint` (shown in the `/` menu); `arguments` (named positions); substitutions in the body (`$ARGUMENTS`, `$1` to `$9`, `${AGENT86_SKILL_DIR}`, `${AGENT86_SESSION_ID}`); `context: fork` (run as a sub-agent with its own context, `agent:` naming the specialty); `model`; `paths` (offered to the model only after a matching file is touched). Open, and risky: inline `` !`command` `` lines whose output is put into the skill before the model reads it, which run programs and so would be for trusted skills only, through the executor and the approval gate.
+- **Output styles.** Markdown files in `~/.agent86/output-styles/` and `.agent86/output-styles/` (frontmatter `name`, `description`) add a `system_for` section after `BASE_IDENTITY`, which stays. Built-ins: `concise`, `explanatory`, and `teaching` (the model leaves small pieces for the user to write). `[ui] output_style` and `/style`. Project styles need trust. Open: whether a style may replace the sections after the identity.
+- **A scripted status line.** `[ui.status_line] command`, `refresh_s`, `padding`. The command runs on each status change (debounced to 300 ms) through the executor with the scrubbed environment, given a JSON object on stdin: session id, workspace, model ref and window, context used (tokens, percent), cost (session, turn, whether priced), usage, approval mode, git branch and whether dirty, agent86's version, output style, display levels, running sub-agents, and task counts (the fields `run --json` and the `com.maetek.agent86/state` extension already produce). Its first 3 stdout lines replace the built-in line, keeping ANSI colors and OSC 8 links and stripping every other control through `text::sanitize`, fitted to the width. On an error or a 1 s timeout the built-in line shows, marked. A project setting needs trust.
+- **Keybindings:** `~/.agent86/keybindings.toml` maps actions (`submit`, `newline`, `cancel`, `transcript`, `toggle_thinking`, `cycle_mode`, `history_prev`, ...) to keys per context (`input`, `panel`, `picker`, `surface`, `transcript`), chords included (`ctrl+x ctrl+e`); `/keybindings` opens it; conflicts are reported at start. Key handling in `app.rs` moves from match arms to an action table.
+- **Vim mode:** `[ui] editor_mode = "vim"` in `input.rs`: normal, insert, and visual modes; motions `h j k l w b e 0 $ gg G`; operators `d c y` with motions; `x p u .`; `i a I A o O`; the mode shown in the status line.
+- **Themes:** `[ui] theme` (`dark`, `light`, `ansi`, or a file); the interface's styles read from a palette instead of fixed colors, with `Style::Magenta` still reserved for agent86UI surfaces.
+- **Small ones:** `/copy [n]`, a reply to the clipboard through OSC 52; Ctrl+G edits the prompt in `$EDITOR`.
+- **Tests:** command discovery and running; substitutions; hidden skills absent from the request; an output style in the system message with the prefix stable; a status-line fixture script (its stdin JSON, colors kept, controls stripped, the timeout fallback); keybinding parsing and conflicts; vim motions as `input.rs` units.
+
+**17. Background sessions and the session view.** Every session is tied today to the terminal or ACP client that started it.
+
+- **A supervisor,** `agent86 daemon`, started on demand and exiting after 30 idle minutes with no sessions, listening on a socket only the user can reach (`~/.agent86/run/daemon.sock`, mode 0600, or a named pipe with a per-user ACL on Windows), each connection authenticated with a token from `~/.agent86/run/daemon.token`. It speaks ACP (the `src/acp` server, generalized from stdio to any stream) plus agent86 methods: `sessions/list` with status (`working`, `needs_input`, `idle`, `completed`, `failed`, `stopped`), `sessions/attach`, and `sessions/stop`.
+- **Starting:** `agent86 --bg "<prompt>"` creates a session in the daemon, in a git worktree of its own (`worktree.rs`; `[background] isolation = "worktree" | "none"`), and prints its id. `/background` (`/bg`) hands the current session to the daemon after the turn and leaves the interface.
+- **Managing:** `agent86 sessions` (the view: status, title, age, cost, last line; Enter attaches, `r` replies without attaching, `s` stops), `agent86 attach <id>` (the terminal interface as an ACP client of the daemon, the largest part), `agent86 logs <id>`, `stop`, and `rm`.
+- **Approvals:** questions wait in the daemon's `PromptQueue` with status `needs_input` until someone attaches or replies, with a desktop notification (20). `[background] approval` defaults to `ask`.
+- **Recovery:** a worker that crashes restarts from its last checkpoint (tier 2's continue), at most 3 times.
+- **Tests:** the daemon's lifecycle; two clients at once; status changes; a waiting approval; recovery from a checkpoint; the socket's permissions; the token check.
+- **Open:** whether the terminal interface always runs as a client of a harness (one code path) or only when attaching.
+
+**18. Background specialists, messaging, teams, and orchestration.** Specialists run in the turn's foreground today and cannot talk to each other.
+
+- **Background delegation** (needs F1): `delegate` gains `background: true`; the sub-agent runs on its own thread, as a fan-out does, and its result arrives as an inbox item. Tools `agent_status` and `agent_stop`; the card stays live. `[agents] max_background` (4); spend shared with the turn's cost cap.
+- **Messaging:** `send_message` (to a running background specialist by name or id, into its inbox, or from a specialist to its caller) and `list_agents`. Messages carry their sender and are redacted.
+- **Teams** (`[agents] teams = true`, experimental): a lead and named teammates, each a background specialist with its own context, sharing a team task list (item 9's table with `team_id` and `claimed_by`; claims made atomically in SQLite) and messages. A teammate whose specialty has `approval: plan` sends its plan to the lead to approve. Hooks `teammate_idle`, `task_created`, `task_completed`.
+- **Orchestration with fresh contexts** (the "opt-in orchestration" already listed above): a pipeline that runs specialists in sequence and in parallel, each with a fresh context, resumable after a failure from a per-run cache, started only when the user asks (`/orchestrate <file>`, `run --orchestrate <file>`), never offered to the model by default. Open: the format (a declarative TOML pipeline, or an embedded scripting language such as Rhai, checked against the MSRV).
+- **More specialist frontmatter:** `disallowed_tools`, `mcp_servers` (servers only this specialty starts), `hooks`, `memory` (`project`, `user`, or `none`: a namespace of its own in the store), `background` (its default), `think` or `effort`, `initial_prompt`, `color` (its card's color), and `instructions: false` (item 1).
+- **The main session in a worktree:** `enter_worktree` and `exit_worktree` tools move the main session's jail into a new worktree and back (the existing `isolate` is for specialists), asked about.
+- **Tests:** a background result through the inbox; `agent_stop`; messages both ways; two threads racing for a team task; a pipeline run and resumed once its format is chosen; each new frontmatter key.
+
+**19. Headless and scripting extras.** Today `run --json` returns one object at the end.
+
+- **Streaming output:** `run --output-format stream-json` writes one JSON object per line: `{"type": "init", ...}` (session id, model, tools, MCP servers, workspace), then one per `TurnEvent` (`text` as deltas only with `--partial`, otherwise whole assistant messages per step; `thinking`; `tool_call`; `tool_result`, content capped; `usage`; `compacted`; `notice`; `ui`; `hook` with `--include-hooks`; `retry`, a provider retry, needing a new event), sub-agent events carrying `parent_call_id`, and last `{"type": "result", ...}` holding exactly `run --json`'s object. Field names pinned in a fixture; floats through `python_float`.
+- **Streaming input:** `run --input-format stream-json` reads user messages as JSON lines on stdin (`{"type": "user", "text": ...}`), each starting a turn in the same session after the last ends; `--replay-user-messages` echoes them.
+- **Structured answers:** `run --json-schema <file or inline>`: the final answer must be JSON valid against the schema (checked with `jsonschema`, already used by `agent86-ui`); on failure the error goes back to the model as a user message, up to 2 times, as the verification gate does; `run --json` gains `structured` (before `final`); exit 1 if it never validates. Open: providers' native structured output for the last step.
+- **Fallback models:** `[model] fallback = ["provider:model", ...]` and `run --fallback-model`: when retries are exhausted on a retryable error (429, 5xx, overloaded, connection), the same request goes to the next model, with a notice and a `model_fallback` trace event; the main model is tried again next turn. Beside `Router`, read through `active_provider`.
+- **Reproducible runs:** `--bare` loads no instruction files, hooks, plugins, memory recall, or discovered skills, and no project config beyond the flags.
+- **Prompt control:** `--system-prompt <text or @file>` replaces the default system prompt (the user's choice; `BASE_IDENTITY` stays the default) and `--append-system-prompt` adds to it.
+- **Tools and rules:** `--tools <list>` limits the registry to the named tools; `--allow` and `--deny` (5).
+- **Sessions:** `--session-id <uuid>` chooses the id; `--no-save` keeps the session in memory only.
+- **Approvals without a person:** `--permission-prompt-tool mcp__<server>__<tool>` sends each question to an MCP tool that answers allow or deny.
+- **Inline specialists:** `run --agents <json>` defines specialists for one run, parsed as files are and trusted as the user's own.
+- **Tests:** `tests/cli_run.rs` for each flag; the stream's lines against a fixture; the schema retry; a fallback after the mock server answers 529.
+
+**20. Notifications and CI.** agent86 is local by design and has no hosted service, which stays a choice. Two parts of other agents' remote features fit a local tool:
+
+- **Desktop notifications** when a turn longer than `[ui.notify] after_s` (30) ends, or a question is waiting, while the terminal is unfocused (focus reports, `CSI ? 1004 h`, where supported): OSC 9 or OSC 777 to the terminal by default, or `[ui.notify] command` (given JSON on stdin) for the system's notifier. ACP clients notify on their own. Tested through `screen.rs`'s output.
+- **A GitHub Action** in a repository of its own: installs agent86 from the release, runs `agent86 --model ... run --json` with rules (5) or `dont_ask`, posts the answer as a pull request comment, and can be triggered by an `@agent86` comment; keys come from repository secrets as environment variables. Example workflows go in the documentation.
+
+**21. Enterprise and providers.**
+
+- **A key command:** `[providers.<name>] key_command = ["op", "read", "op://vault/item/key"]` (argv, no shell), run when the key is needed, its output trimmed, held in memory for `key_command_ttl_s` (300), and redacted everywhere. It runs a program, so it needs trust in a project file. It fits the credential policy, since the key never sits in config.
+- **A managed policy file,** read first and applied last so it cannot be overridden: `/etc/agent86/policy.toml` (Linux), `/Library/Application Support/agent86/policy.toml` (macOS), `%ProgramData%\agent86\policy.toml` (Windows), plus `policy.d/*.toml`. The keys it sets are locked (a user or project value is ignored with a notice); lists such as `permissions.deny` are joined; and it may set `allowed_providers`, `allowed_models`, `allowed_mcp_servers` and `denied_mcp_servers` (by name, command, or URL pattern), `hooks.managed_only`, `permissions.managed_only`, `plugins.allowed_marketplaces`, `approval.disable_auto`, pricing, and instruction text that always loads. A policy file that does not parse stops agent86 (failing closed). `agent86 config --origin` and `/status` show where each setting came from. `config.rs`'s layered merge gains a top layer with a set of locked paths.
+- **Providers:** `bedrock` (Anthropic models over Bedrock's streaming API, signed with SigV4, credentials from the standard AWS chain: environment, profiles, SSO cache, `credential_process`; a region), `vertex` (Anthropic and Gemini models on Vertex AI, with an access token from a key command or a service-account JWT exchange; project and region), and `azure` (Azure OpenAI and Azure AI Foundry through the OpenAI-compatible adapter with an `api-key` header and `api-version`, possibly config only). Each with pricing entries.
+- **Gateways:** `base_url` for the `anthropic` and `google` adapters as well, and `[providers.<name>] headers` (values `${VAR}` only, under the secret guard).
+- **Telemetry:** OpenTelemetry metrics beside the spans (`agent86.sessions`, `agent86.tokens` by type, `agent86.cost.usd`, `agent86.lines_changed`, `agent86.tool.calls` by tool and outcome, `agent86.approvals` by decision), and log events carrying prompts only with `[observability] log_prompts = true`; OTLP/HTTP with JSON, as the spans are.
+- **Tests:** a key-command fixture (redaction, caching, the failure message); policy locking, list joining, and failing closed; SigV4 against AWS's published test vectors, and Bedrock's stream from a mock-server fixture; the Vertex token flow mocked; a golden metrics document.
+
+**22. Bundled skills for review and setup.** Built-in skills embedded as the built-in specialists are (`crates/agent86-core/src/skills/builtin/*.md`), at the lowest precedence, each switchable (`[skills] builtins = false`, or by name):
+
+- **`review`** (`/review [target]`): the working tree against `HEAD`, a branch against its base, or a pull request through `gh` when installed. Correctness bugs first, then breaks of the project's instruction files, then cleanups; each finding with `path:line`, severity, and a failure scenario. It spreads file groups over the `reviewer` specialist in parallel when `[agents]` is on. `--fix` applies findings after approval.
+- **`security-review`:** the same shape with a security checklist (injection, authentication, secrets in code, unsafe deserialization, SSRF, path traversal, and dependency advisories through `cargo deny` or `npm audit` when present).
+- **`simplify`:** reuse, dead code, and simplification in the changed code, then applies them.
+- **`init`** (`/init`, `agent86 init`): surveys the repository (build files, test commands, layout, conventions) and writes `AGENTS.md` (item 1), asking before replacing one.
+- **`agent86 doctor` and `/doctor`** (a built-in command, not a skill): the config parses, provider keys resolve (never printed), the model answers (optional, uses the network), MCP and language servers start, the sandbox backend is present, instruction files and hooks are sane, skills parse, and whether an update is out.
+- **Tests:** each skill parses and is listed; `doctor` against fixtures in an isolated home; `init` writing the file in a fixture repository with a mock model.
+
+**23. Smaller session features,** each small and independent:
+
+- **`/goal <condition>`:** checked before a final answer by a one-shot call on the cheap model reading the transcript; if unmet, a user message says what remains, at most 3 times a goal, as the verification gate does. `/goal clear`.
+- **`/btw <question>`:** a side question answered in a separate one-shot call with the conversation as context, while the turn runs, never added to the session.
+- **`/branch [name]` and `/fork`:** copy the session to a new id at this point (state and agent86's tables); `run --session <id> --fork`; `/sessions` shows each branch's parent.
+- **An advisor:** `[model] advisor` and an `ask_advisor` tool through which the model consults a stronger model mid-turn with a question and recent context; priced and counted; `/advisor on|off`.
+- **`/context`:** the next request's estimated tokens by category (identity, environment, skills list, MCP section, instruction files, output style, agent86UI section; built-in and per-server tool schemas; user, assistant, and tool-result messages, aged results apart; turn note; reserve; free), from `working.rs` with calibration.
+- **`/compact [focus]`:** compaction now, with the focus added to the summarizer's prompt; `[limits] compact_at` (a percentage of the window) for when automatic compaction starts.
+- **`/recap`:** a one-line summary of the session on the cheap model, also shown when resuming a session idle for over an hour.
+- **`/export [path]`:** the session as Markdown (redacted) or JSON.
+- **`/add-dir <path>`** (with item 5's `additional_dirs`) and **`/cd <path>`**, which moves the session's workspace (jail, instruction files, the `SessionDirs` record), asked about.
+- **`/effort low|medium|high|max`** and `--effort`: one setting mapped by each adapter (Anthropic's thinking budget, OpenAI's `reasoning_effort`, Gemini's thinking level, Ollama's `think`), kept per session.
+- **Prompt suggestions:** after a turn, an optional cheap-model call guesses the next prompt, shown dimmed in the input box and taken with Tab; `[ui] suggestions`, off by default for cost.
+- **`/usage`:** cost by model, skill, specialist, and MCP server for the session and the last 7 and 30 days, from the trace or a usage table.
+- **`/alias name = expansion`**, kept in `[ui.aliases]`.
+- **`agent86 import --from <tool>`:** copies MCP server definitions, skill directories, and instruction files from other agents' config locations into agent86's, showing a diff and writing through `config_writer`.
+- **`agent86 purge [--project]`:** deletes a project's (or all) local data: its sessions, file history, trust and approval entries, remembered secrets in the keyring, and memory recorded there, after showing counts and asking.
+- **Deferred tool schemas,** `tool_search`: when the tools' schemas pass `[tools] defer_schemas_over` (proposed 15% of the window), MCP tools are listed by name and one line each, and `tool_search` (a query, or `select:name,name`) returns full schemas, after which those tools carry their schemas in later requests. Selected tools are appended at the end, so the prefix holds. Aimed at local models with small windows, and measured with the eval set.
+- **`multi_edit`:** several replacements in one file applied all or none, with one approval and one diff.
+- **`/diff`:** the session's changes (from file history, item 4) or `git diff`, coloured in the transcript view.
+- **Management commands** for the items above (`/hooks`, `/permissions`, `/plugins`, `/instructions`, `/sandbox`, `/lsp`, `/tasks`, `/jobs`, `/style`), each in the registry (`COMMANDS`) and in ACP's command list where it makes sense.
+
+**A possible order** (not decided): the small, self-contained items first (1, 8, 9, 12); then F2 with item 5 and `accept_edits`, then plan mode (3); then F1 with items 13, 14, and background specialists (18); hooks (2), starting with `pre_tool_use` and `post_tool_use`; rewind (4); F3 with item 10; item 19; the review mode (6) after item 5 and its eval set; then the large items (7, 11, 15, 16, 17, 21). Items 22 and 23 fit anywhere.
+
+**Open across items:** how far to go in reading other agents' file names, plugin layouts, and hook JSON spellings; whether project instruction files need trust or an approval of their own; whether the terminal interface becomes a client of a harness (17); and the dependency budget (certificate generation, Landlock, a WebSocket client, LSP types, a PDF extractor, SigV4, a scripting language).
