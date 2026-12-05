@@ -101,6 +101,7 @@ Version 1.4.0 (2026-12-04) does everything the Python version did, and more; [do
 - [ ] 1.3.1: scheduled jobs, which the agent schedules for itself and a per-user OS timer runs with no session open, pausing at an approval instead of failing (planned, see [docs/scheduling.md](docs/scheduling.md))
 - [ ] 1.3.2: vault secrets (`${secret:NAME}`) in MCP server settings (planned; the release roadmap is in [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md))
 - [x] 1.4.0: local models, faster: every request starts with what the one before it sent, so a local server's prompt cache holds and a long session no longer reads its whole conversation again at every turn, plus `[providers.ollama] think` to set how much a thinking model thinks (released 2026-12-04; see [docs/releases/v1.4.0.md](docs/releases/v1.4.0.md))
+- [ ] 1.4.1: better control of local models that repeat themselves: more sampling settings per provider, a stall watch that catches more kinds of repetition, and a stop when the model keeps repeating after a reminder (planned; see [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md))
 - [ ] 1.5.0 and 1.5.1: Python and TypeScript bindings for the library, as `agent86-core` on PyPI and `@maetek/agent86-core` on npm (planned, see [ADR 0004](docs/adr/0004-python-and-typescript-bindings.md))
 
 Notes for every release are in [docs/releases](docs/releases).
