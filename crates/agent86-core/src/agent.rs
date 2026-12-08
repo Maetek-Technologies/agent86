@@ -137,14 +137,17 @@ pub const REASONING_LOOP_NOTICE: &str =
     "\n[the model's reasoning was repeating itself; stopped it]\n";
 
 /// Said, beyond Python, when an Ollama model's reasoning loops a second time in a
-/// turn. Ollama's runner can get into a state where every reply is the same
-/// character repeated (seen with a 2-bit model and a 4-bit KV cache on ROCm), and
-/// it stays there for every request until the model is unloaded, so asking again
-/// cannot help; `ollama stop` unloads it.
+/// turn. With flash attention on, some models answer a long prompt with one
+/// character repeated, every time, so asking again cannot help. Seen 2026-12-01
+/// with Bonsai2.5:27b (a 2-bit Qwen 3.5 hybrid) on ROCm: commas for agent86's
+/// 18k-token request with the cache at `q4_0`, `q8_0`, or `f16`, and right
+/// answers with flash attention off. A short prompt worked either way, which is
+/// why the model looked fine in `ollama run`.
 pub fn ollama_loop_hint(model: &str) -> String {
     format!(
-        "[if Ollama keeps doing this, its runner may be stuck: \
-         `ollama stop {model}` unloads the model, and the next request loads it fresh]\n"
+        "[if {model} keeps doing this, try Ollama with flash attention off: set \
+         OLLAMA_FLASH_ATTENTION=0 (and unset OLLAMA_KV_CACHE_TYPE, which needs it) and \
+         restart Ollama; some models repeat one character on long prompts with it on]\n"
     )
 }
 
