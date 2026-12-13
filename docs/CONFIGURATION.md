@@ -62,3 +62,14 @@ temperature = 0.6
 ```
 
 A specialist sub-agent can set its own in its frontmatter (`temperature: 1.0`), which wins over its model's section ([subagents.md](subagents.md)). Summaries always use 0.0. Anthropic's API takes 0 to 1, so a higher value is sent as 1; Gemini takes no sampling settings, so the setting does nothing there, and neither does it for a model that refuses sampling parameters. Like every provider setting, it needs a project to be trusted when it is set in the project's file.
+
+## Context sizing
+
+`[limits] context_sizing` (beyond Python, on by default) sizes what each request carries to the model's window. Each tool result is cut to a third of the conversation's budget, keeping its start and end. Once a request passes half the budget, older results go out as short stubs; the session keeps them whole. The budget shrinks for a model whose reported input tokens run above agent86's estimate, and on a window under 32k the default output cap and the reserve are held to a share of it. On a small local window this saves time and tokens (see [releases/v1.2.3.md](releases/v1.2.3.md)). On a model with a large window it can lose what an earlier turn read, so turn it off there:
+
+```toml
+[limits]
+context_sizing = false
+```
+
+Off, results go to the model whole until compaction, as they did in the Python version. Programs that embed agent86 set the same thing with `AgentBuilder::context_sizing(false)`.
