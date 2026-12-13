@@ -358,6 +358,20 @@ impl AgentBuilder {
         self
     }
 
+    /// Whether context is sized to the window (`[limits] context_sizing` in the
+    /// CLI's config; on by default). On, each tool result is cut to a share of the
+    /// conversation budget, older results are sent as short stubs once a request
+    /// passes half of it (the conversation keeps them whole), the budget shrinks
+    /// for a model whose reported input runs above the estimate, and on a small
+    /// window the default output cap and the reserve are held to a share of it.
+    /// Off, results are sent whole until compaction, as agent86's Python
+    /// predecessor did: better recall of what earlier turns read on a model with a
+    /// large window, at the cost of more input tokens per request.
+    pub fn context_sizing(mut self, on: bool) -> Self {
+        self.limits.context_sizing = on;
+        self
+    }
+
     /// Seconds a command or fetch may run (60 by default).
     pub fn tool_timeout(mut self, timeout: Duration) -> Self {
         self.tool_timeout = timeout;

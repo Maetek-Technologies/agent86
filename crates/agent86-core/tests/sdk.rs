@@ -400,6 +400,58 @@ async fn the_step_limit_stops_a_runaway_turn() {
     assert_eq!(provider.requests().len(), 2);
 }
 
+/// A tool whose every page is 20,000 characters (about 5,000 tokens).
+fn pages() -> FnTool {
+    FnTool::new(
+        "read_page",
+        "One page of a long document.",
+        json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}),
+        |args: &Map<String, Value>, _ctx| {
+            let n = args.get("n").and_then(Value::as_i64).unwrap_or(0);
+            let head = format!("page {n}: ");
+            Ok(format!("{head}{}", "x".repeat(20_000 - head.len())))
+        },
+    )
+}
+
+/// The first page's observation in the last request of a turn that read seven
+/// pages (about 35,000 tokens) in a 64,000-token window: past half the budget,
+/// still under it, so nothing is compacted either way.
+async fn first_page_after_seven(name: &str, sizing: Option<bool>) -> String {
+    let workspace = Workspace::new(name);
+    let mut replies: Vec<Completion> = (1..=7)
+        .map(|n| calls(&[(&format!("c{n}"), "read_page", json!({"n": n}))]))
+        .collect();
+    replies.push(text("Read them all."));
+    let provider = Scripted::new(replies);
+    let mut builder = Agent::builder()
+        .provider(provider.clone())
+        .workspace(&workspace.0)
+        .tool(pages())
+        .context_window(64_000);
+    if let Some(on) = sizing {
+        builder = builder.context_sizing(on);
+    }
+    let mut agent = builder.build().unwrap();
+    let result = agent.run("Read pages 1 to 7.").await.unwrap();
+    assert_eq!(result.answer, "Read them all.");
+    assert_eq!(provider.requests().len(), 8);
+    observation(&provider, "c1")
+}
+
+#[tokio::test]
+async fn context_sizing_ages_old_results_unless_turned_off() {
+    let sized = first_page_after_seven("sizing-default", None).await;
+    assert!(sized.starts_with("page 1: "), "{sized}");
+    assert!(sized.contains("[older result shortened from 20000 characters"));
+    assert!(sized.len() < 1_000, "{}", sized.len());
+    assert_eq!(first_page_after_seven("sizing-on", Some(true)).await, sized);
+
+    let whole = first_page_after_seven("sizing-off", Some(false)).await;
+    assert!(whole.starts_with("page 1: "));
+    assert_eq!(whole.chars().count(), 20_000);
+}
+
 #[test]
 fn build_refuses_what_is_missing_or_taken() {
     let workspace = Workspace::new("refusals");
