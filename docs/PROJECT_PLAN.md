@@ -1150,6 +1150,14 @@ Decided (2026-10-28): no differential test harness that runs the Python implemen
 
 Parked (2026-10-28): output caps that depend on the model, such as a larger default for models known to think. `/limits` and the interface's offer to raise a limit cover the case without a table of thinking models to keep current, and it would change defaults Python users rely on. Revisit if the offer proves too frequent in practice.
 
+Proposed (2026-12-13): `[limits] context_sizing` for embedders, asked for by agent86-desktop. The setting is in the CLI's config only. `sdk::AgentBuilder` takes its limits from `builtin_config()`, where `context_sizing` is `true`, and has no method to change it, so an embedder cannot turn it off. agent86-desktop builds every thread this way (`agent_factory.rs`), so its threads always age older tool results into 400-character stubs once the conversation passes half the budget (`memory::sizing::aged_view`). On a local model with a large window, that loses what an earlier turn read: a needle test on 2026-12-13 (qwen4 under oMLX, 454k tokens read in turn 1, asked about in turn 2) recalled 1 of 3 facts with sizing on and 3 of 3 with it off.
+
+- **`sdk`:** `AgentBuilder::context_sizing(bool)`, setting `limits.context_sizing`, beside `max_steps` and `max_wall_clock_s`. With it off, the builder behaves as the CLI does with `context_sizing = false`: results are not cut to a share of the budget, nothing is aged, and the output cap and reserve are not calibrated (`Harness::cap_result`, `aged_view`, `sized_output`).
+- **Bindings:** the same option in the Python and TypeScript builders (1.5.0, 1.5.1) when they land.
+- **Tests:** a builder test that the flag reaches `Harness::limits`; a mock-provider turn past half the budget that keeps an old result whole with the flag off and stubs it with the flag on.
+- **Docs:** CONFIGURATION.md's `context_sizing` entry says embedders set it through the builder.
+- **Release:** a patch release; agent86-desktop picks it up with its next `=` pin (its plan, §7a).
+
 ### Proposed (2026-12-04): the feature backlog
 
 Status: proposed, not decided with the maintainer, nothing implemented, no release assigned. Twenty-three areas where agent86 lacks a feature that users of other coding agents rely on, gathered on 2026-12-04 against 1.4.0 (`0ff388f`) from a survey of those tools' documented behavior. Each item says what the feature does, how it would be built here (files, types, config, commands, every surface), what it must respect, how it is tested, and what is still open. Every name below (config keys, tools, commands, trace kinds, events) is a proposal to settle when the item is designed. An item that is accepted gets its own decision date, release, and, where the design is significant, an ADR. Everything here is beyond Python and is recorded in the "Known ... differences" sections as it lands.
