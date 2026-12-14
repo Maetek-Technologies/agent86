@@ -103,3 +103,7 @@ Checkpointing tier 2 (`docs/checkpointing.md`) shipped as 1.3.0, a minor release
 ## Amendment: renumbered 1.5.0 and 1.5.1 (2026-12-04)
 
 A release for local models (a stable prompt prefix for servers' prompt caches, and `[providers.ollama] think`) took 1.4.0, a minor release because it adds `config::Think`. The Python bindings are now 1.5.0 and the TypeScript bindings 1.5.1, with ADR 0006's strict mode still landing alongside them. Nothing else in this decision changes. Where the text above says 1.4.0 or 1.4.1 for the bindings, read 1.5.0 or 1.5.1.
+
+## Amendment: renumbered 1.6.0 and 1.6.1 (2026-12-14)
+
+After 1.4.1, parking and scheduled jobs (planned as 1.3.1, behind releases that had shipped) were moved up to 1.5.0, a minor release, and MCP vault secrets to 1.5.1. The Python bindings are now 1.6.0 and the TypeScript bindings 1.6.1, with ADR 0006's strict mode still alongside them. Nothing else in this decision changes. Where the text above says 1.5.0 or 1.5.1 for the bindings, read 1.6.0 or 1.6.1.
