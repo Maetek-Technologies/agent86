@@ -775,7 +775,16 @@ has four items that touch this design:
    after), and the trace event. CLI test: create a job by hand, run `schedule
    run <id>` against the mock provider in an isolated HOME, and check that
    the turn ran, the session persisted, and the result was recorded; a
-   changed project file fails the run (decision 6).
+   changed project file fails the run (decision 6). *(Built 2026-12-14, in
+   `src/schedule_run.rs`, with `schedule list` and `show` too.)* A run reads
+   the job's own config (the user's file, the workspace's project file under
+   the trust recorded at creation, the job's model) and none of the
+   `AGENT86_*` variables, so it does the same from a terminal or a service.
+   The project's state is recorded as none, trusted, or restricted, the
+   latter two with the file's SHA-256, so any edit to a file that needs
+   trust fails the run (`trust::file_state`, which never asks and counts
+   only a remembered yes). Until slice 4, `ask` declines side effects, as a
+   piped `run` does.
 3. **`tick` and the daemon.** `run_due(now)` with the run lock and the
    catch-up rules, `schedule tick` (one pass, then exit), and the daemon loop
    over the same function, with a clean shutdown on Ctrl+C. Integration

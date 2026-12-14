@@ -155,6 +155,19 @@ pub fn review(paths: &ConfigPaths) -> Option<Review> {
     })
 }
 
+/// The project file's state, for a decision that is made once and checked later
+/// without asking (a scheduled job, beyond Python): `None` when there is no file or
+/// it needs no trust, else its SHA-256 and whether those exact bytes are trusted.
+/// Never asks and never honours [`TRUST_ENV`]: only a remembered yes counts.
+pub fn file_state(paths: &ConfigPaths) -> Option<(String, bool)> {
+    let bytes = std::fs::read(&paths.project).ok()?;
+    let mut layer = normalize_layer(read_toml_layer(&paths.project).ok()?);
+    if take_untrusted(&mut layer).is_empty() {
+        return None;
+    }
+    Some((sha256_hex(&bytes), review(paths).is_none()))
+}
+
 /// Settle `paths.project_trust` before the config is loaded. `forced` is
 /// `--trust-project` or [`TRUST_ENV`]; `ask` puts a [`Review`] to the user (`None`
 /// without a terminal). A yes is remembered; a forced run is not.

@@ -158,6 +158,29 @@ enum Command {
     /// Speak the Agent Client Protocol on stdin and stdout, so an editor such as
     /// Zed can drive agent86 (see docs/ACP.md).
     Acp,
+
+    /// Scheduled jobs: list, inspect, and run them (see docs/scheduling.md).
+    #[command(subcommand)]
+    Schedule(ScheduleCommand),
+}
+
+#[derive(Subcommand)]
+enum ScheduleCommand {
+    /// List scheduled jobs, with each one's next fire and last run.
+    List,
+
+    /// Show a job's whole definition and its last run, as JSON.
+    Show {
+        /// The job's id (see list).
+        id: String,
+    },
+
+    /// Run a job now, once, in a fresh session, as its schedule would; the
+    /// schedule itself is unchanged.
+    Run {
+        /// The job's id (see list).
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -479,6 +502,7 @@ fn main() -> ExitCode {
         Some(Command::Trace(command)) => trace_command(&config, command, &stderr),
         Some(Command::Mcp(command)) => mcp_command(&config, command, &stderr),
         Some(Command::Memory(command)) => memory_command(&config, command, &stderr),
+        Some(Command::Schedule(command)) => schedule_command(command, &stderr),
         Some(Command::Acp) => {
             // Stdout belongs to the protocol: nothing else may print to it here.
             let backend = match agent86::acp::harness::HarnessBackend::with_secret_store(
@@ -1714,6 +1738,85 @@ fn persist(store: Option<&SessionStore>, state: &AgentState, as_json: bool, stde
     if let Some(Err(error)) = store.map(|store| store.persist(state)) {
         if !as_json {
             stderr.dim(&format!("memory: could not save the session: {error}"));
+        }
+    }
+}
+
+/// `agent86 schedule ...` (beyond Python). Jobs carry their own workspace, model,
+/// and approval mode, so the process's config and flags do not apply.
+fn schedule_command(command: ScheduleCommand, stderr: &Stderr) -> ExitCode {
+    let Some(runner) = agent86::schedule_run::Runner::for_user() else {
+        stderr.error("no home directory, so there is no job store");
+        return ExitCode::from(1);
+    };
+    let fail = |error: &dyn std::fmt::Display| {
+        stderr.error(&agent86::escape::show_controls(&error.to_string()));
+        ExitCode::from(1)
+    };
+    match command {
+        ScheduleCommand::List => {
+            let jobs = match runner.store.load() {
+                Ok(jobs) => jobs,
+                Err(error) => return fail(&error),
+            };
+            if jobs.is_empty() {
+                stderr.dim("no scheduled jobs");
+                return ExitCode::SUCCESS;
+            }
+            let mut stdout = std::io::stdout().lock();
+            for job in &jobs {
+                let next = match (job.enabled, job.next_fire) {
+                    (false, _) => "disabled".to_owned(),
+                    (true, Some(at)) => at.to_string(),
+                    (true, None) => "done".to_owned(),
+                };
+                let last = job
+                    .last_run
+                    .as_ref()
+                    .map_or("never run", |run| run.status.as_str());
+                let task: String = job.task.chars().take(60).collect();
+                let _ = writeln!(
+                    stdout,
+                    "{}  next {next}  last {last}  {}",
+                    job.id,
+                    agent86::escape::show_controls(&task.replace('\n', " "))
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        ScheduleCommand::Show { id } => match runner.store.get(&id) {
+            Ok(Some(job)) => match serde_json::to_string_pretty(&job) {
+                Ok(text) => {
+                    println!("{text}");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => fail(&error),
+            },
+            Ok(None) => fail(&agent86::schedule::StoreError::NoJob { id }),
+            Err(error) => fail(&error),
+        },
+        ScheduleCommand::Run { id } => {
+            let now = jiff::Timestamp::now();
+            let record = match runner.run_job(&id, agent86::schedule_run::Fire::Now, now) {
+                Ok(record) => record,
+                Err(error) => return fail(&error),
+            };
+            let session = record.session_id.as_deref().unwrap_or("-");
+            let output = record.output.as_deref().unwrap_or_default();
+            if record.status == agent86::schedule::RunStatus::Ok {
+                if !output.is_empty() {
+                    println!("{output}");
+                }
+                stderr.dim(&format!("job {id}: ok (session {session})"));
+                ExitCode::SUCCESS
+            } else {
+                stderr.error(&format!(
+                    "job {id}: {} (session {session}): {}",
+                    record.status.as_str(),
+                    agent86::escape::show_controls(output)
+                ));
+                ExitCode::from(1)
+            }
         }
     }
 }

@@ -191,8 +191,31 @@ pub enum ProjectState {
     None,
     /// Trusted, with the SHA-256 of the bytes the user trusted.
     Trusted { sha256: String },
-    /// Present and not trusted: only its trust-free settings applied.
-    Restricted,
+    /// Present and not trusted, with the SHA-256 of its bytes then: only its
+    /// trust-free settings applied.
+    Restricted { sha256: String },
+}
+
+impl ProjectState {
+    /// The project file under `paths` as it stands now, as [`trust::file_state`]
+    /// reads it: never asking, and counting only a remembered yes.
+    ///
+    /// [`trust::file_state`]: crate::trust::file_state
+    pub fn of(paths: &crate::config::ConfigPaths) -> Self {
+        match crate::trust::file_state(paths) {
+            None => Self::None,
+            Some((sha256, true)) => Self::Trusted { sha256 },
+            Some((sha256, false)) => Self::Restricted { sha256 },
+        }
+    }
+
+    /// The trust a run under this state loads the project file with.
+    pub fn trust(&self) -> crate::config::ProjectTrust {
+        match self {
+            Self::None | Self::Trusted { .. } => crate::config::ProjectTrust::Trusted,
+            Self::Restricted { .. } => crate::config::ProjectTrust::Restricted,
+        }
+    }
 }
 
 /// Who made a job.
@@ -250,6 +273,20 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    /// The status as stored and shown.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Ok => "ok",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+            Self::Parked => "parked",
+            Self::Expired => "expired",
+            Self::Interrupted => "interrupted",
+            Self::Missed => "missed",
+        }
+    }
+
     /// Whether a run in this state holds its job back from firing (decision 5).
     pub fn holds_job(self) -> bool {
         matches!(self, Self::Running | Self::Parked)
@@ -273,6 +310,10 @@ pub enum StoreError {
     Newer { path: PathBuf, version: u32 },
     /// Another process held the lock past [`LOCK_WAIT`].
     Busy { path: PathBuf },
+    /// No job has this id.
+    NoJob { id: String },
+    /// The job's last run is still running or parked, so it cannot start another.
+    Held { id: String, status: RunStatus },
     Io {
         path: PathBuf,
         error: std::io::Error,
@@ -300,6 +341,15 @@ impl fmt::Display for StoreError {
                 path.display()
             ),
             Self::Io { path, error } => write!(f, "cannot write {}: {error}", path.display()),
+            Self::NoJob { id } => write!(f, "no scheduled job '{id}'"),
+            Self::Held {
+                id,
+                status: RunStatus::Parked,
+            } => write!(
+                f,
+                "job '{id}' has a run waiting for you; continue it before starting another"
+            ),
+            Self::Held { id, .. } => write!(f, "job '{id}' is already running"),
             Self::Job(error) => error.fmt(f),
         }
     }
@@ -762,6 +812,67 @@ mod tests {
         );
         assert!(RunStatus::Parked.holds_job() && RunStatus::Running.holds_job());
         assert!(!RunStatus::Interrupted.holds_job());
+    }
+
+    #[test]
+    fn status_names_are_the_stored_ones() {
+        for status in [
+            RunStatus::Running,
+            RunStatus::Ok,
+            RunStatus::Failed,
+            RunStatus::Stopped,
+            RunStatus::Parked,
+            RunStatus::Expired,
+            RunStatus::Interrupted,
+            RunStatus::Missed,
+        ] {
+            assert_eq!(serde_json::to_value(status).unwrap(), status.as_str());
+        }
+    }
+
+    #[test]
+    fn the_project_state_tells_no_file_trusted_and_restricted_apart() {
+        use crate::config::{ConfigPaths, ProjectTrust};
+        let home = temp_home("project");
+        let paths = ConfigPaths {
+            user: Some(home.join(".agent86").join("config.toml")),
+            project: home.join("work").join(".agent86").join("config.toml"),
+            project_trust: ProjectTrust::Restricted,
+        };
+        std::fs::create_dir_all(paths.project.parent().unwrap()).unwrap();
+        assert_eq!(ProjectState::of(&paths), ProjectState::None, "no file");
+
+        std::fs::write(&paths.project, "[limits]\nmax_steps = 5\n").unwrap();
+        assert_eq!(
+            ProjectState::of(&paths),
+            ProjectState::None,
+            "trust-free only"
+        );
+
+        std::fs::write(&paths.project, "[sandbox]\nmode = \"none\"\n").unwrap();
+        let hash = crate::trust::sha256_hex(&std::fs::read(&paths.project).unwrap());
+        let restricted = ProjectState::of(&paths);
+        assert_eq!(
+            restricted,
+            ProjectState::Restricted {
+                sha256: hash.clone()
+            }
+        );
+        assert_eq!(restricted.trust(), ProjectTrust::Restricted);
+
+        let review = crate::trust::review(&paths).unwrap();
+        crate::trust::record(&paths, &review);
+        let trusted = ProjectState::of(&paths);
+        assert_eq!(trusted, ProjectState::Trusted { sha256: hash });
+        assert_eq!(trusted.trust(), ProjectTrust::Trusted);
+
+        // An edit after trust is a different, untrusted file.
+        std::fs::write(&paths.project, "[sandbox]\nmode = \"docker\"\n").unwrap();
+        assert!(matches!(
+            ProjectState::of(&paths),
+            ProjectState::Restricted { .. }
+        ));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
