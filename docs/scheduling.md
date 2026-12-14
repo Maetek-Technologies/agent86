@@ -153,13 +153,16 @@ new form never changes stored jobs.
 
 *(Revised 2026-12-14.)*
 
-- **DST.** A `daily_at` time that a DST change skips fires at the first
-  instant after the gap; a time that occurs twice fires once, at the first
-  occurrence. This is `jiff`'s `Disambiguation::Compatible`, stated here so
-  the tests pin it.
+- **DST.** A `daily_at` time that a DST change skips is moved forward by
+  the gap's length (02:30 on a day that skips 02:00 to 03:00 fires at
+  03:30); a time that occurs twice fires once, at the first occurrence. This
+  is `jiff`'s `Disambiguation::Compatible` (RFC 5545's rule, and Temporal's
+  default), stated here so the tests pin it. *(Corrected 2026-12-14, when
+  slice 1 was built: this said "at the first instant after the gap", which
+  is not what `Compatible` does.)*
 - **The math lives in the core crate**, as a pure module
-  (`crates/agent86-core/src/schedule_time.rs`: the forms, `next_fire(now)`,
-  `advance_after(fire)`, parsing), so backlog item 14's session timers use
+  (`crates/agent86-core/src/schedule_time.rs`: the forms, `first_fire`,
+  `advance_after(fire, now)`, the catch-up rule as `due`, parsing), so backlog item 14's session timers use
   the same forms and the same tests. The store and the runner stay in the
   binary.
 - **Weekdays** (decided with the maintainer, 2026-12-14, replacing the
@@ -758,10 +761,15 @@ has four items that touch this design:
 
 ## Phased implementation (each a testable vertical slice)
 
-1. **The schedule math and the store.** `schedule_time.rs` in the core crate:
-   `next_fire` and `advance_after` for all three forms, and `daily_at` with
-   `days`, across time zones, DST gaps and folds, and the catch-up rules. The store: load and save
-   round trip, atomicity, and the store lock.
+1. **The schedule math and the store** *(built 2026-12-14)*.
+   `schedule_time.rs` in the core crate: `first_fire`, `advance_after`, and
+   `due` for all three forms, and `daily_at` with `days`, across time zones,
+   DST gaps and folds, and the catch-up rules. The store (`src/schedule.rs`):
+   the `Job` model, load and save round trip, atomicity, and the store lock.
+   A store that cannot be read, or that a newer agent86 wrote, is an error
+   and is never written over (losing the user's jobs is worse than a failed
+   change), and the file is written readable by the user only where the OS
+   has modes.
 2. **Execution and `schedule run <id>`.** `run_job` over `assemble_in`, the
    turn, persistence, the run record (`running` before, the end status
    after), and the trace event. CLI test: create a job by hand, run `schedule
