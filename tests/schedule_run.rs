@@ -7,7 +7,7 @@ mod support;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use support::{sse_text, sse_tool_calls, MockServer};
+use support::{sse_text, sse_tool_calls, MockServer, Reply};
 
 const TEST_KEY: &str = "sk-test-0123456789abcdefghij";
 
@@ -69,10 +69,19 @@ impl Home {
         std::fs::write(self.store(), serde_json::to_string_pretty(&store).unwrap()).unwrap();
     }
 
+    /// The job as stored, read again briefly if a writer is mid-rename (Windows
+    /// can refuse a read then).
     fn job(&self) -> Value {
-        let store: Value =
-            serde_json::from_str(&std::fs::read_to_string(self.store()).unwrap()).unwrap();
-        store["jobs"][0].clone()
+        for _ in 0..50 {
+            let read = std::fs::read_to_string(self.store())
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            if let Some(store) = read {
+                return store["jobs"][0].clone();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the store could not be read");
     }
 
     fn command(&self, args: &[&str]) -> Command {
@@ -323,4 +332,226 @@ async fn an_unknown_job_or_an_empty_store_says_so() {
     assert_eq!(output.status.code(), Some(1));
     assert!(text(&output.stderr).contains("no scheduled job 'job-ffffffff'"));
     assert!(!home.store().exists(), "a refused run writes no store");
+}
+
+fn at(offset_s: i64) -> String {
+    jiff::Timestamp::from_second(jiff::Timestamp::now().as_second() + offset_s)
+        .unwrap()
+        .to_string()
+}
+
+fn instant(text: &Value) -> jiff::Timestamp {
+    text.as_str().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn a_tick_runs_a_due_job_once_and_catches_up_past_now() {
+    let server = MockServer::start(vec![sse_text("Ran.", "stop")]).await;
+    let home = Home::new("tick", &server);
+    // Five hours behind: one fire, not five.
+    let missed = at(-5 * 3600 - 30);
+    home.write_job(json!({"next_fire": missed}));
+
+    let output = home.run(&["schedule", "tick"]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(
+        text(&output.stderr).contains("job job-0000abcd: ok"),
+        "{}",
+        text(&output.stderr)
+    );
+    assert_eq!(server.requests().len(), 1);
+    let job = home.job();
+    assert_eq!(job["last_run"]["status"], "ok");
+    let next = instant(&job["next_fire"]);
+    let then = instant(&json!(missed));
+    assert!(next > jiff::Timestamp::now(), "advanced past now: {next}");
+    assert_eq!(
+        (next.as_second() - then.as_second()) % 3600,
+        0,
+        "on the job's grid"
+    );
+
+    // Nothing is due now, so a second tick runs nothing.
+    let output = home.run(&["schedule", "tick"]).await;
+    assert!(output.status.success());
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn a_held_run_lock_makes_a_tick_give_way_at_once() {
+    let server = MockServer::start(vec![sse_text("never", "stop")]).await;
+    let home = Home::new("busy", &server);
+    home.write_job(json!({"next_fire": at(-60)}));
+    let before = std::fs::read_to_string(home.store()).unwrap();
+    // As a run in another process would hold it.
+    let store = agent86::schedule::Scheduler::under_home(&home.root.join("home"));
+    let lock = store.try_run_lock().unwrap();
+    assert!(matches!(lock, agent86::schedule::RunLock::Held(Some(_))));
+
+    let output = home.run(&["schedule", "tick"]).await;
+    assert!(output.status.success());
+    assert!(
+        text(&output.stderr).contains("in progress"),
+        "{}",
+        text(&output.stderr)
+    );
+    let output = home.run(&["schedule", "run", "job-0000abcd"]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("in progress"));
+    assert_eq!(std::fs::read_to_string(home.store()).unwrap(), before);
+    assert!(server.requests().is_empty());
+
+    drop(lock);
+    let output = home.run(&["schedule", "tick"]).await;
+    assert!(output.status.success());
+    assert_eq!(server.requests().len(), 1, "due once the lock is free");
+}
+
+#[tokio::test]
+async fn a_one_shot_fires_within_its_grace_window_and_is_missed_after_it() {
+    let server = MockServer::start(vec![sse_text("Once.", "stop")]).await;
+    let home = Home::new("oneshot", &server);
+    let late = at(-600);
+    home.write_job(json!({"schedule": {"kind": "at", "at": late}, "next_fire": late}));
+    let output = home.run(&["schedule", "tick"]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let job = home.job();
+    assert_eq!(job["last_run"]["status"], "ok");
+    assert!(job.get("next_fire").is_none(), "a one-shot is done: {job}");
+    assert_eq!(server.requests().len(), 1);
+
+    let too_late = at(-2 * 3600);
+    home.write_job(json!({"schedule": {"kind": "at", "at": too_late}, "next_fire": too_late}));
+    let output = home.run(&["schedule", "tick"]).await;
+    assert!(output.status.success());
+    assert!(text(&output.stderr).contains("missed its time"));
+    let job = home.job();
+    assert_eq!(job["last_run"]["status"], "missed");
+    assert_eq!(job["enabled"], false);
+    assert!(job.get("next_fire").is_none());
+    assert_eq!(server.requests().len(), 1, "a missed job is not run");
+}
+
+#[tokio::test]
+async fn a_job_whose_run_waits_for_the_user_is_skipped_not_queued() {
+    let server = MockServer::start(vec![sse_text("never", "stop")]).await;
+    let home = Home::new("parked", &server);
+    home.write_job(json!({
+        "next_fire": at(-60),
+        "last_run": {"status": "parked", "session_id": "0123456789ab", "started_at": at(-3600)},
+    }));
+    let output = home.run(&["schedule", "tick"]).await;
+    assert!(output.status.success());
+    assert!(text(&output.stderr).contains("waiting for you"));
+    let job = home.job();
+    assert_eq!(job["last_run"]["status"], "parked");
+    assert!(instant(&job["next_fire"]) > jiff::Timestamp::now());
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_killed_run_becomes_interrupted_and_continue_carries_it_on() {
+    let server = MockServer::start(vec![
+        sse_tool_calls(&[("a", "read_file", r#"{"path":"notes.txt"}"#)]),
+        Reply::StallAfter(String::new()),
+        sse_text("Carried on.", "stop"),
+    ])
+    .await;
+    let home = Home::new("interrupted", &server);
+    std::fs::write(home.project().join("notes.txt"), "remember the milk\n").unwrap();
+    home.write_job(json!({}));
+    let mut child = home
+        .command(&["schedule", "run", "job-0000abcd"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while server.requests().len() < 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the second request never came"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let job = home.job();
+    assert_eq!(
+        job["last_run"]["status"], "running",
+        "the dead run is still recorded running"
+    );
+    let session_id = job["last_run"]["session_id"].clone();
+
+    // It is not due, but a tick that takes the run lock knows the run is dead.
+    let output = home.run(&["schedule", "tick"]).await;
+    assert!(output.status.success());
+    assert!(text(&output.stderr).contains("schedule continue job-0000abcd"));
+    assert_eq!(home.job()["last_run"]["status"], "interrupted");
+    assert_eq!(server.requests().len(), 2, "never continued on its own");
+
+    let output = home.run(&["schedule", "continue", "job-0000abcd"]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout).trim(), "Carried on.");
+    let job = home.job();
+    assert_eq!(job["last_run"]["status"], "ok");
+    assert_eq!(
+        job["last_run"]["session_id"], session_id,
+        "the same session"
+    );
+    assert_eq!(job["run_count"], 1, "a continue is not a new run");
+    // The continued request went on from the saved step: the file's text is in it.
+    let last = server.requests().last().unwrap().body.to_string();
+    assert!(last.contains("remember the milk"), "{last}");
+
+    // A finished run cannot be continued again.
+    let output = home.run(&["schedule", "continue", "job-0000abcd"]).await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("cannot be continued: its last run is ok"));
+}
+
+#[tokio::test]
+async fn the_daemon_fires_a_job_when_due_advances_it_and_stops_cleanly() {
+    let server = MockServer::start(vec![sse_text("Ran.", "stop")]).await;
+    let home = Home::new("daemon", &server);
+    home.write_job(json!({"next_fire": at(2)}));
+    let child = home
+        .command(&["schedule", "daemon"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while home.job()["last_run"]["status"] != "ok" {
+        assert!(std::time::Instant::now() < deadline, "the job never ran");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // Advanced an interval on, and not fired again meanwhile.
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    assert_eq!(server.requests().len(), 1);
+    let next = instant(&home.job()["next_fire"]);
+    assert!(
+        next.as_second() > jiff::Timestamp::now().as_second() + 3000,
+        "{next}"
+    );
+
+    #[cfg(unix)]
+    {
+        let status = Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let output = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        assert!(text(&output.stderr).contains("stopped"));
+    }
+    #[cfg(not(unix))]
+    {
+        let mut child = child;
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
 }

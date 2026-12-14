@@ -181,6 +181,19 @@ enum ScheduleCommand {
         /// The job's id (see list).
         id: String,
     },
+
+    /// Continue a job's last run that was interrupted, stopped by a limit, or
+    /// failed, from its last saved step, in the same session.
+    Continue {
+        /// The job's id (see list).
+        id: String,
+    },
+
+    /// Run every job that is due, once, and exit (what the OS timer calls).
+    Tick,
+
+    /// Stay in the foreground and run jobs as they come due, until Ctrl+C.
+    Daemon,
 }
 
 #[derive(Subcommand)]
@@ -1797,27 +1810,106 @@ fn schedule_command(command: ScheduleCommand, stderr: &Stderr) -> ExitCode {
         },
         ScheduleCommand::Run { id } => {
             let now = jiff::Timestamp::now();
-            let record = match runner.run_job(&id, agent86::schedule_run::Fire::Now, now) {
-                Ok(record) => record,
-                Err(error) => return fail(&error),
-            };
-            let session = record.session_id.as_deref().unwrap_or("-");
-            let output = record.output.as_deref().unwrap_or_default();
-            if record.status == agent86::schedule::RunStatus::Ok {
-                if !output.is_empty() {
-                    println!("{output}");
-                }
-                stderr.dim(&format!("job {id}: ok (session {session})"));
-                ExitCode::SUCCESS
-            } else {
-                stderr.error(&format!(
-                    "job {id}: {} (session {session}): {}",
-                    record.status.as_str(),
-                    agent86::escape::show_controls(output)
-                ));
-                ExitCode::from(1)
-            }
+            let result = runner.run_job(&id, agent86::schedule_run::Fire::Now, now);
+            print_job_run(&id, result, stderr)
         }
+        ScheduleCommand::Continue { id } => {
+            let result = runner.continue_job(&id, jiff::Timestamp::now());
+            print_job_run(&id, result, stderr)
+        }
+        ScheduleCommand::Tick => match runner.tick(jiff::Timestamp::now()) {
+            Ok(report) => {
+                report_tick(&report, stderr);
+                ExitCode::SUCCESS
+            }
+            Err(error) => fail(&error),
+        },
+        ScheduleCommand::Daemon => {
+            // Ctrl+C stops the running turn at its next safe point; the daemon
+            // records that run as interrupted and exits.
+            let stop = runner.stop.clone();
+            std::thread::spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    return;
+                };
+                if runtime.block_on(tokio::signal::ctrl_c()).is_ok() {
+                    stop.request();
+                }
+            });
+            stderr.dim(&format!(
+                "running scheduled jobs from {}; Ctrl+C stops",
+                runner.store.path().display()
+            ));
+            let tick_s = agent86::schedule_run::DEFAULT_TICK_S;
+            runner.daemon(tick_s, |pass| match pass {
+                Ok(report) => report_tick(report, stderr),
+                Err(error) => stderr.warn(&agent86::escape::show_controls(&error.to_string())),
+            });
+            stderr.dim("stopped");
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+/// A run's outcome: the answer on stdout, the status on stderr, exit 1 unless ok.
+fn print_job_run(
+    id: &str,
+    result: Result<agent86::schedule::RunRecord, agent86::schedule::StoreError>,
+    stderr: &Stderr,
+) -> ExitCode {
+    let record = match result {
+        Ok(record) => record,
+        Err(error) => {
+            stderr.error(&agent86::escape::show_controls(&error.to_string()));
+            return ExitCode::from(1);
+        }
+    };
+    let session = record.session_id.as_deref().unwrap_or("-");
+    let output = record.output.as_deref().unwrap_or_default();
+    if record.status == agent86::schedule::RunStatus::Ok {
+        if !output.is_empty() {
+            println!("{output}");
+        }
+        stderr.dim(&format!("job {id}: ok (session {session})"));
+        ExitCode::SUCCESS
+    } else {
+        stderr.error(&format!(
+            "job {id}: {} (session {session}): {}",
+            record.status.as_str(),
+            agent86::escape::show_controls(output)
+        ));
+        ExitCode::from(1)
+    }
+}
+
+/// What a tick did, on stderr.
+fn report_tick(report: &agent86::schedule_run::TickReport, stderr: &Stderr) {
+    if report.busy {
+        stderr.dim("another scheduled run is in progress; its due jobs wait for the next tick");
+        return;
+    }
+    for id in &report.interrupted {
+        stderr.warn(&format!(
+            "job {id}: its last run was interrupted; `agent86 schedule continue {id}` continues it"
+        ));
+    }
+    for id in &report.missed {
+        stderr.warn(&format!("job {id}: missed its time, and is disabled"));
+    }
+    for id in &report.held {
+        stderr.dim(&format!(
+            "job {id}: skipped, its last run is waiting for you"
+        ));
+    }
+    for (id, record) in &report.ran {
+        let session = record.session_id.as_deref().unwrap_or("-");
+        stderr.dim(&format!(
+            "job {id}: {} (session {session})",
+            record.status.as_str()
+        ));
     }
 }
 

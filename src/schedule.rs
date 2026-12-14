@@ -32,6 +32,9 @@ use std::time::{Duration, Instant};
 /// The store's name, under `~/.agent86`.
 pub const FILE_NAME: &str = "schedule.json";
 
+/// The run lock's name, beside the store.
+pub const RUN_LOCK_NAME: &str = "schedule-run.lock";
+
 /// The store's format. A store with a higher version was written by a newer
 /// agent86 and is read, but never written.
 pub const VERSION: u32 = 1;
@@ -314,6 +317,10 @@ pub enum StoreError {
     NoJob { id: String },
     /// The job's last run is still running or parked, so it cannot start another.
     Held { id: String, status: RunStatus },
+    /// Another run holds the run lock.
+    RunBusy,
+    /// The job's last run cannot be continued, and why.
+    NotContinuable { id: String, why: String },
     Io {
         path: PathBuf,
         error: std::io::Error,
@@ -350,6 +357,13 @@ impl fmt::Display for StoreError {
                 "job '{id}' has a run waiting for you; continue it before starting another"
             ),
             Self::Held { id, .. } => write!(f, "job '{id}' is already running"),
+            Self::RunBusy => write!(
+                f,
+                "another scheduled run is in progress; try again when it ends"
+            ),
+            Self::NotContinuable { id, why } => {
+                write!(f, "job '{id}' cannot be continued: {why}")
+            }
             Self::Job(error) => error.fmt(f),
         }
     }
@@ -368,6 +382,15 @@ struct Document {
     version: u32,
     #[serde(default)]
     jobs: Vec<Job>,
+}
+
+/// The run lock's state ([`Scheduler::try_run_lock`]).
+#[derive(Debug)]
+pub enum RunLock {
+    /// Ours until dropped; `None` on a file system with no locks.
+    Held(Option<File>),
+    /// Another process is running a job.
+    Busy,
 }
 
 /// The job store: a handle on one `schedule.json`.
@@ -491,6 +514,29 @@ impl Scheduler {
             return Err(self.io(error));
         }
         Ok(())
+    }
+
+    /// The run lock (`schedule-run.lock` beside the store), held for the whole of
+    /// a tick or a run, never waited for (decision 9): with `max_concurrent = 1`
+    /// a second runner gives way at once. The OS releases it when its holder
+    /// dies, which is how a run left `running` is known to be dead.
+    pub fn try_run_lock(&self) -> Result<RunLock, StoreError> {
+        let dir = self.file.parent().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir).map_err(|error| self.io(error))?;
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(RUN_LOCK_NAME))
+            .map_err(|error| self.io(error))?;
+        match file.try_lock() {
+            Ok(()) => Ok(RunLock::Held(Some(file))),
+            Err(TryLockError::WouldBlock) => Ok(RunLock::Busy),
+            Err(TryLockError::Error(error)) if error.kind() == std::io::ErrorKind::Unsupported => {
+                Ok(RunLock::Held(None))
+            }
+            Err(TryLockError::Error(error)) => Err(self.io(error)),
+        }
     }
 
     /// The exclusive store lock, waiting up to [`LOCK_WAIT`]. `None` only on a file
@@ -872,6 +918,25 @@ mod tests {
             ProjectState::of(&paths),
             ProjectState::Restricted { .. }
         ));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_run_lock_is_taken_once_and_never_waited_for() {
+        let home = temp_home("runlock");
+        let store = Scheduler::under_home(&home);
+        let first = store.try_run_lock().unwrap();
+        assert!(matches!(first, RunLock::Held(Some(_))), "{first:?}");
+        // Another handle (as another process would) gives way at once.
+        let other = Scheduler::under_home(&home);
+        let started = Instant::now();
+        assert!(matches!(other.try_run_lock().unwrap(), RunLock::Busy));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // The store lock is a different lock: changes go on during a run.
+        other.add(job("while running")).unwrap();
+        drop(first);
+        assert!(matches!(other.try_run_lock().unwrap(), RunLock::Held(_)));
+        assert!(home.join(".agent86").join(RUN_LOCK_NAME).exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 
