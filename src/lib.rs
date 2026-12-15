@@ -17,7 +17,6 @@ pub mod history;
 pub mod keys;
 pub mod mentions;
 pub mod repl;
-pub mod schedule;
 pub mod schedule_run;
 pub mod session_dirs;
 pub mod setup;
@@ -27,6 +26,6 @@ pub mod update;
 pub use agent86_core::{
     agent, agent86ui, agents_def, approval, ask, broken_json, config, config_writer, difflib,
     escape, guardrails, limits, mcp, memory, observability, otel, pricing, prompt, provider,
-    pyjson, router, schedule_time, sdk, secrets, session, skills, specialty_turn, stall, subagent,
-    tools, trust, turn, types, vault, verify, worktree,
+    pyjson, router, schedule, schedule_time, sdk, secrets, session, skills, specialty_turn, stall,
+    subagent, tools, trust, turn, types, vault, verify, worktree,
 };

@@ -110,7 +110,28 @@ pub fn assemble_with(
     // Tools are jailed to the directory `agent86` runs in, as in Python.
     let workspace = std::env::current_dir()
         .map_err(|error| SetupError::Workspace(format!("could not open the workspace: {error}")))?;
-    assemble_in(config, &workspace, prompt, secret_store)
+    let mut assembly = assemble_in(config, &workspace, prompt, secret_store)?;
+    offer_schedule(&mut assembly.harness);
+    Ok(assembly)
+}
+
+/// Offer the schedule tools on the user's job store (beyond Python;
+/// `docs/scheduling.md`): for the surfaces where a user works (`run`, the
+/// terminal and plain loop, ACP), never for a job run, which assembles through
+/// [`assemble_in`] alone so that a job cannot make jobs. With no home directory
+/// there is no store, and nothing is offered.
+pub fn offer_schedule(harness: &mut Harness) {
+    let Some(home) = crate::config::home_dir() else {
+        return;
+    };
+    let user_config = home.join(".agent86").join("config.toml");
+    if let Err(error) = harness.attach_schedule(
+        crate::schedule::Scheduler::under_home(&home),
+        Some(user_config),
+        crate::schedule_run::DEFAULT_TICK_S,
+    ) {
+        eprintln!("schedule: {error}");
+    }
 }
 
 /// [`assemble_with`] jailed to `workspace` instead of the current directory: an

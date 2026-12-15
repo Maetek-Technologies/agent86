@@ -1199,6 +1199,9 @@ impl Harness {
         };
 
         let sid = state.session_id.clone();
+        if let Some(schedule) = &self.context.schedule {
+            schedule.set_session(&sid);
+        }
         let mut fields = vec![("task", json!(display_text))];
         if let Some(continuation) = continuing {
             // agent86's own fields (Python never continues a turn).
@@ -2268,6 +2271,13 @@ impl Harness {
         // registry's refusal, which says so, before the gate is consulted.
         if !self.context.scope_allows(&call.name) {
             return Resolution::Settled(self.registry.dispatch(call, &self.context));
+        }
+        // A call that could only fail is answered with why, and nobody is asked.
+        if let Some(reason) = tool.refusal(&call.arguments, &self.context) {
+            return Resolution::Settled(ToolResult {
+                call_id: call.id.clone(),
+                ..crate::tools::failure(&call.name, reason)
+            });
         }
         let decision = self.gate.decide(tool.as_ref(), call, &self.context);
         if decision.parked() {

@@ -175,6 +175,12 @@ enum ScheduleCommand {
         id: String,
     },
 
+    /// Remove a job. A run already under way finishes; its session is kept.
+    Cancel {
+        /// The job's id (see list).
+        id: String,
+    },
+
     /// Run a job now, once, in a fresh session, as its schedule would; the
     /// schedule itself is unchanged.
     Run {
@@ -1820,6 +1826,14 @@ fn schedule_command(command: ScheduleCommand, stderr: &Stderr) -> ExitCode {
                 }
                 Err(error) => fail(&error),
             },
+            Ok(None) => fail(&agent86::schedule::StoreError::NoJob { id }),
+            Err(error) => fail(&error),
+        },
+        ScheduleCommand::Cancel { id } => match runner.store.remove(&id) {
+            Ok(Some(job)) => {
+                stderr.dim(&format!("cancelled {}", job.id));
+                ExitCode::SUCCESS
+            }
             Ok(None) => fail(&agent86::schedule::StoreError::NoJob { id }),
             Err(error) => fail(&error),
         },

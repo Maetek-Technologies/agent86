@@ -321,7 +321,7 @@ async fn tools_model_and_config_commands_report_the_session() {
 
     assert!(
         text.contains(
-            "agent86> tools: delegate, edit_file, find_files, list_dir, python_exec, read_file, recall, remember, run_command, search_files, web_fetch, write_file\n"
+            "agent86> tools: delegate, edit_file, find_files, list_dir, python_exec, read_file, recall, remember, run_command, schedule_cancel, schedule_create, schedule_list, search_files, web_fetch, write_file\n"
         ),
         "{text}"
     );
@@ -431,7 +431,7 @@ async fn skills_lists_the_discovered_skills() {
         "{text}"
     );
     assert!(
-        text.contains(", run_command, search_files, use_skill, web_fetch,"),
+        text.contains(", run_command, schedule_cancel, schedule_create, schedule_list, search_files, use_skill, web_fetch,"),
         "{text}"
     );
 }

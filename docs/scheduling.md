@@ -163,8 +163,10 @@ new form never changes stored jobs.
 - **The math lives in the core crate**, as a pure module
   (`crates/agent86-core/src/schedule_time.rs`: the forms, `first_fire`,
   `advance_after(fire, now)`, the catch-up rule as `due`, parsing), so backlog item 14's session timers use
-  the same forms and the same tests. The store and the runner stay in the
-  binary.
+  the same forms and the same tests. The runner stays in the binary.
+  *(Corrected 2026-12-14, when slice 5 was built: the store moved to the core
+  crate too, as `crates/agent86-core/src/schedule.rs`, because the schedule
+  tools live there and write it; it needs nothing of the binary's.)*
 - **Weekdays** (decided with the maintainer, 2026-12-14, replacing the
   decision of 2026-10-31 that ruled out a weekly form). "Weekdays at 9" is
   the commonest request no form covers, so `daily_at` takes an optional
@@ -716,7 +718,7 @@ has four items that touch this design:
 
 - **`crates/agent86-core/src/schedule_time.rs`** (new): the schedule forms,
   `next_fire(now)`, `advance_after(fire)`, and parsing, pure (decision 3).
-- **`src/schedule.rs`** (new): the `Job` model (id, task, schedule,
+- **`crates/agent86-core/src/schedule.rs`** (new; first `src/schedule.rs`, moved in slice 5): the `Job` model (id, task, schedule,
   workspace, model, approval, `agent` or `tools`, project trust at creation,
   `created_at` and `created_by`, `enabled`, the last run's record, and
   `run_count`); the `Scheduler` store (load and save with an atomic write,
@@ -764,7 +766,8 @@ has four items that touch this design:
 1. **The schedule math and the store** *(built 2026-12-14)*.
    `schedule_time.rs` in the core crate: `first_fire`, `advance_after`, and
    `due` for all three forms, and `daily_at` with `days`, across time zones,
-   DST gaps and folds, and the catch-up rules. The store (`src/schedule.rs`):
+   DST gaps and folds, and the catch-up rules. The store (`src/schedule.rs`,
+   since slice 5 `crates/agent86-core/src/schedule.rs`):
    the `Job` model, load and save round trip, atomicity, and the store lock.
    A store that cannot be read, or that a newer agent86 wrote, is an error
    and is never written over (losing the user's jobs is worse than a failed
@@ -832,7 +835,24 @@ has four items that touch this design:
    `schedule_list`. Tests: creation refused under `deny`, *asked under
    `auto`*, refused with no prompt, and landing in the store; no workspace
    argument; absent in a sub-agent and in a job run; the model only ever
-   sees the job's fields, never a secret.
+   sees the job's fields, never a secret. *(Built 2026-12-14.)* The store
+   moved to the core crate. `Harness::attach_schedule` offers the tools, with a
+   `ScheduleAccess` on `ToolContext::schedule`; `setup::offer_schedule` calls it
+   for `run`, the terminal and plain loop, and ACP, never for a job run (which
+   assembles through `assemble_in` alone), and `ToolContext::fork` drops it, so
+   a sub-agent is neither offered the tools nor able to call them. A new
+   `Tool::refusal` answers a call that could only fail (a definition the store
+   would reject, an `at` already past, an unknown tool or specialty, a tool a
+   job run never offers, a task the ingress guardrail blocks, or no access
+   here) with the reason, before the gate, so nobody is asked about it.
+   Beyond the design, the tools see and touch only the session's own
+   workspace's jobs: `schedule_list` shows those, never a run's output, and
+   `schedule_cancel` refuses another workspace's job. The preview of an `auto`
+   job names the side-effecting tools its runs would call unasked. `agent86
+   schedule cancel <id>` is the user's way to remove any job. A job's
+   `created_by` records the session, set as each turn starts. Left for later:
+   `job_created` and the other trace events (slice 6), `agent86 schedule add`,
+   and changing a job (cancel and create again for now).
 6. **Config, trace events, the run log, and the start-up note.**
 7. **Desktop notifications** (`src/notify.rs`), with `notify` per job and
    in `[schedule]`. Tests: the command line per OS, and which statuses

@@ -1,10 +1,11 @@
-//! Scheduled jobs' store, beyond Python ([docs/scheduling.md](../docs/scheduling.md)).
+//! Scheduled jobs' store, beyond Python (`docs/scheduling.md`).
 //!
 //! Jobs live in `~/.agent86/schedule.json` (decision 1), never in the memory
 //! database, whose schema is Python's: one JSON document, `{"version": 1, "jobs":
 //! [...]}`, holding each job's definition and the record of its last run. When a
-//! job fires is decided by [`agent86_core::schedule_time`]; running it is a later
-//! slice.
+//! job fires is decided by [`crate::schedule_time`]; running one is the binary's
+//! (`schedule_run`). The store is here, in the core crate, because the schedule
+//! tools (`tools::schedule`) write it from a session.
 //!
 //! Several processes touch the store: a session creating a job, the CLI's
 //! commands, and the runner recording a run (decision 9). Every change is a

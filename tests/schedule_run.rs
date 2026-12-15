@@ -159,6 +159,10 @@ async fn a_job_runs_in_a_fresh_session_and_its_run_is_recorded() {
     let requests = server.requests();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].body.to_string().contains("Say hello"));
+    // A job cannot make jobs: a run is never offered the schedule tools.
+    let offered = requests[0].body["tools"].to_string();
+    assert!(offered.contains("read_file"), "{offered}");
+    assert!(!offered.contains("schedule_"), "{offered}");
 
     let job = home.job();
     let run = &job["last_run"];
@@ -686,4 +690,46 @@ async fn the_daemon_fires_a_job_when_due_advances_it_and_stops_cleanly() {
         child.kill().unwrap();
         child.wait().unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_session_is_offered_the_schedule_tools_but_creating_needs_someone_to_ask() {
+    let server = MockServer::start(vec![
+        sse_tool_calls(&[(
+            "c",
+            "schedule_create",
+            r#"{"task": "Check the build", "every_s": 3600}"#,
+        )]),
+        sse_text("I could not schedule it.", "stop"),
+    ])
+    .await;
+    let home = Home::new("tools-offered", &server);
+    // Piped, even `auto` has nobody to ask about a guarded change.
+    let output = home
+        .run_in_project(&["--approval", "auto", "run", "check the build hourly"])
+        .await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let requests = server.requests();
+    let offered = requests[0].body["tools"].to_string();
+    for name in ["schedule_create", "schedule_cancel", "schedule_list"] {
+        assert!(offered.contains(name), "{offered}");
+    }
+    let answered = requests[1].body["messages"].to_string();
+    assert!(answered.contains("Not executed"), "{answered}");
+    assert!(!home.store().exists(), "nothing was written");
+}
+
+#[tokio::test]
+async fn schedule_cancel_removes_a_job() {
+    let server = MockServer::start(vec![]).await;
+    let home = Home::new("cancel", &server);
+    home.write_job(json!({}));
+    let output = home.run(&["schedule", "cancel", "job-0000abcd"]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert!(text(&output.stderr).contains("cancelled job-0000abcd"));
+    let listed = home.run(&["schedule", "list"]).await;
+    assert!(text(&listed.stderr).contains("no scheduled jobs"));
+    let again = home.run(&["schedule", "cancel", "job-0000abcd"]).await;
+    assert_eq!(again.status.code(), Some(1));
+    assert!(text(&again.stderr).contains("no scheduled job 'job-0000abcd'"));
 }
