@@ -177,6 +177,7 @@ fn new_job(args: &Map<String, Value>, ctx: &ToolContext, now: Timestamp) -> Resu
     let agent = arguments.optional_string("agent");
     let tools = arguments.string_list("tools");
     let model = arguments.optional_string("model");
+    let notify = arguments.optional_string("notify");
     arguments
         .finish()
         .map_err(|error| invalid(SCHEDULE_CREATE, error))?;
@@ -252,6 +253,13 @@ fn new_job(args: &Map<String, Value>, ctx: &ToolContext, now: Timestamp) -> Resu
     if let Some(model) = &model {
         crate::types::ModelRef::parse(model).map_err(|error| error.to_string())?;
     }
+    let notify =
+        match notify {
+            None => None,
+            Some(text) => Some(crate::schedule::Notify::parse(&text).ok_or_else(|| {
+                format!("notify must be attention, always, or never, not {text:?}")
+            })?),
+        };
     // The task is the goal of every run: it passes the ingress guardrail now, and
     // again at each fire, as any goal does.
     let report = access.guardrails.inspect_ingress(&task);
@@ -272,7 +280,7 @@ fn new_job(args: &Map<String, Value>, ctx: &ToolContext, now: Timestamp) -> Resu
             approval,
             agent,
             tools,
-            notify: None,
+            notify,
             project,
             created_by: CreatedBy::Model {
                 session_id: access.session(),
@@ -364,6 +372,11 @@ fn definition(job: &Job) -> String {
         format!("approval: {}", describe_approval(job.approval)),
         format!("tools: {}", describe_scope(job)),
         format!("project config: {}", describe_project(&job.project)),
+        format!(
+            "notifications: {}",
+            job.notify
+                .map_or("as [schedule] notify says", |notify| notify.as_str())
+        ),
     ]
     .join("\n")
 }
@@ -450,6 +463,11 @@ impl Tool for ScheduleCreateTool {
                 },
                 "model": {
                     "description": "The model for each run, as provider:model. The configured default when left out.",
+                    "type": "string",
+                },
+                "notify": {
+                    "description": "Which runs end in a desktop notification: attention (those that need the user), always, or never. The user's setting when left out.",
+                    "enum": ["attention", "always", "never"],
                     "type": "string",
                 },
             },

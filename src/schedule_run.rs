@@ -413,7 +413,28 @@ impl Runner {
             Fire::Scheduled { .. } => "ran",
         };
         self.log_run(id, how, &record);
+        // A run started by hand is watched by whoever started it.
+        if let Fire::Scheduled { .. } = fire {
+            self.notify(&job, record.status, record.output.as_deref().unwrap_or(""));
+        }
         Ok(record)
+    }
+
+    /// Tell the user about a run of `job` that ended `status`, if the job's
+    /// `notify` (else `[schedule] notify`) wants it; a notifier that fails is
+    /// logged, never more.
+    fn notify(&self, job: &Job, status: RunStatus, output: &str) {
+        let setting = job.notify.unwrap_or(self.settings.notify);
+        if !setting.wants(status) {
+            return;
+        }
+        let notification = notification(job, status, output);
+        if let Err(error) = crate::notify::send(&notification) {
+            self.log.write(
+                Timestamp::now(),
+                &format!("{} notification not sent: {error}", job.id),
+            );
+        }
     }
 
     /// The run log's line for a run that ended.
@@ -442,6 +463,16 @@ impl Runner {
                 .and_then(|job| job.last_run.as_ref())
                 .and_then(|run| run.session_id.clone())
         };
+        for (ids, status) in [
+            (&report.interrupted, RunStatus::Interrupted),
+            (&report.expired, RunStatus::Expired),
+            (&report.missed, RunStatus::Missed),
+        ] {
+            for job in jobs.iter().filter(|job| ids.contains(&job.id)) {
+                let output = job.last_run.as_ref().and_then(|run| run.output.as_deref());
+                self.notify(job, status, output.unwrap_or(""));
+            }
+        }
         for (ids, kind, line) in [
             (
                 &report.interrupted,
@@ -839,6 +870,38 @@ impl Runner {
             }
         }
     }
+}
+
+/// The notification for a run of `job` that ended `status`: the task as the
+/// title, what happened and what to do as the body.
+pub fn notification(job: &Job, status: RunStatus, output: &str) -> crate::notify::Notification {
+    let mut task: String = job.task.chars().take(60).collect();
+    if job.task.chars().count() > 60 {
+        task.push('…');
+    }
+    let last_line = output
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim();
+    let id = &job.id;
+    let body = match status {
+        RunStatus::Ok => format!("{id} finished. agent86 schedule show {id} has its answer."),
+        RunStatus::Parked => format!(
+            "{id} is waiting for you: {last_line} Run agent86 schedule continue {id} at a terminal."
+        ),
+        RunStatus::Failed => format!("{id} failed: {last_line}"),
+        RunStatus::Stopped => {
+            format!("{id} hit a limit: {last_line} agent86 schedule continue {id} carries it on.")
+        }
+        RunStatus::Interrupted => {
+            format!("{id} was interrupted. agent86 schedule continue {id} carries it on.")
+        }
+        RunStatus::Expired => format!("{id} waited too long for you; its step was declined."),
+        RunStatus::Missed => format!("{id} missed its time and is disabled."),
+        RunStatus::Running => format!("{id} is running."),
+    };
+    crate::notify::Notification::new(&format!("agent86: {task}"), &body)
 }
 
 /// What an expired run's step is answered with, and its record says.

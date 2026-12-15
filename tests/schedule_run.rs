@@ -93,6 +93,11 @@ impl Home {
             .env("HOME", self.root.join("home"))
             .env("USERPROFILE", self.root.join("home"))
             .env("AGENT86_TEST_MOCK_KEY", TEST_KEY)
+            // Notifications are recorded, never shown.
+            .env(
+                "AGENT86_NOTIFY_RECORD",
+                self.root.join("notifications.jsonl"),
+            )
             .env_remove("AGENT86_MODEL")
             .env_remove("AGENT86_SANDBOX")
             .env_remove("AGENT86_APPROVAL")
@@ -123,6 +128,36 @@ impl Home {
         let text = std::fs::read_to_string(&path).unwrap();
         let base = text.split("\n# extra\n").next().unwrap().to_owned();
         std::fs::write(&path, format!("{base}\n# extra\n{extra}")).unwrap();
+    }
+
+    /// The notifications sent, as `(title, body)`, read from the recorded
+    /// commands of this platform's notifier.
+    fn notifications(&self) -> Vec<(String, String)> {
+        std::fs::read_to_string(self.root.join("notifications.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| {
+                let command: Value = serde_json::from_str(line).unwrap();
+                let env = |key: &str| {
+                    command["env"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|pair| pair[0] == key)
+                        .map(|pair| pair[1].as_str().unwrap().to_owned())
+                };
+                let args = command["args"].as_array().unwrap();
+                let arg =
+                    |from_end: usize| args[args.len() - from_end].as_str().unwrap().to_owned();
+                match command["program"].as_str().unwrap() {
+                    "powershell" => (
+                        env("AGENT86_NOTIFY_TITLE").unwrap(),
+                        env("AGENT86_NOTIFY_BODY").unwrap(),
+                    ),
+                    _ => (arg(2), arg(1)),
+                }
+            })
+            .collect()
     }
 
     /// The run log.
@@ -821,4 +856,79 @@ async fn schedule_cancel_removes_a_job() {
     let again = home.run(&["schedule", "cancel", "job-0000abcd"]).await;
     assert_eq!(again.status.code(), Some(1));
     assert!(text(&again.stderr).contains("no scheduled job 'job-0000abcd'"));
+}
+
+#[tokio::test]
+async fn scheduled_runs_that_need_the_user_send_a_notification() {
+    let server = MockServer::start(vec![
+        sse_text("All good.", "stop"),
+        // A model call that fails, which the provider does not retry.
+        Reply::Status {
+            status: 400,
+            headers: Vec::new(),
+            body: "boom".into(),
+        },
+        sse_text("Fine by hand.", "stop"),
+        sse_text("Always told.", "stop"),
+    ])
+    .await;
+    let home = Home::new("notify", &server);
+    let due = at(-60);
+    home.write_job(json!({"next_fire": due}));
+
+    // An ok run under the default `attention` is not told.
+    let output = home.run(&["schedule", "tick"]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(home.job()["last_run"]["status"], "ok");
+    assert!(home.notifications().is_empty());
+
+    // A failed one is, with the task as the title.
+    home.write_job(json!({"next_fire": due}));
+    let output = home.run(&["schedule", "tick"]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(home.job()["last_run"]["status"], "failed");
+    let sent = home.notifications();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].0, "agent86: Say hello");
+    assert!(sent[0].1.starts_with("job-0000abcd failed: "), "{sent:?}");
+
+    // A run by hand is watched by whoever ran it, whatever the setting.
+    home.write_job(json!({"notify": "always"}));
+    let output = home.run(&["schedule", "run", "job-0000abcd"]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(home.notifications().len(), 1);
+
+    // The job's own setting wins over `[schedule] notify`.
+    home.add_user_config("[schedule]\nnotify = \"never\"\n");
+    home.write_job(json!({"notify": "always", "next_fire": due}));
+    let output = home.run(&["schedule", "tick"]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let sent = home.notifications();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(
+        sent[1].1,
+        "job-0000abcd finished. agent86 schedule show job-0000abcd has its answer."
+    );
+}
+
+#[tokio::test]
+async fn a_missed_one_shot_is_told_and_a_quiet_one_is_not() {
+    let server = MockServer::start(vec![]).await;
+    let home = Home::new("notify-missed", &server);
+    let too_late = at(-2 * 3600);
+    home.write_job(json!({"schedule": {"kind": "at", "at": too_late}, "next_fire": too_late}));
+    let output = home.run(&["schedule", "tick"]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let sent = home.notifications();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].1, "job-0000abcd missed its time and is disabled.");
+
+    home.write_job(json!({
+        "schedule": {"kind": "at", "at": too_late},
+        "next_fire": too_late,
+        "notify": "never",
+    }));
+    let output = home.run(&["schedule", "tick"]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(home.notifications().len(), 1);
 }

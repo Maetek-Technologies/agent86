@@ -181,10 +181,44 @@ impl Job {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Notify {
-    /// Runs that failed, parked, or were interrupted.
+    /// Runs that need the user: every end but `ok`.
     Attention,
     Always,
     Never,
+}
+
+impl Notify {
+    /// As written in the config and the store.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Attention => "attention",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
+    /// Parse `attention`, `always`, or `never`.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "attention" => Some(Self::Attention),
+            "always" => Some(Self::Always),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    /// Whether a run that ended `status` is told about under this setting. A
+    /// run still `running` never is. Under `attention`, every end but `ok`:
+    /// failed, stopped, parked, expired, interrupted, and missed all need the
+    /// user to look or act.
+    pub fn wants(self, status: RunStatus) -> bool {
+        match self {
+            _ if status == RunStatus::Running => false,
+            Self::Always => true,
+            Self::Never => false,
+            Self::Attention => status != RunStatus::Ok,
+        }
+    }
 }
 
 /// The project file as it stood when a job was created.
@@ -611,6 +645,39 @@ mod tests {
     use crate::schedule_time::{parse_instant, Due};
     use serde_json::json;
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn notify_settings_choose_which_ends_are_told() {
+        use RunStatus::*;
+        let all = [
+            Running,
+            Ok,
+            Failed,
+            Stopped,
+            Parked,
+            Expired,
+            Interrupted,
+            Missed,
+        ];
+        let told = |setting: Notify| -> Vec<RunStatus> {
+            all.into_iter()
+                .filter(|status| setting.wants(*status))
+                .collect()
+        };
+        assert_eq!(
+            told(Notify::Attention),
+            [Failed, Stopped, Parked, Expired, Interrupted, Missed]
+        );
+        assert_eq!(
+            told(Notify::Always),
+            [Ok, Failed, Stopped, Parked, Expired, Interrupted, Missed]
+        );
+        assert!(told(Notify::Never).is_empty());
+        for setting in [Notify::Attention, Notify::Always, Notify::Never] {
+            assert_eq!(Notify::parse(setting.as_str()), Some(setting));
+        }
+        assert_eq!(Notify::parse("loud"), None);
+    }
 
     fn temp_home(tag: &str) -> PathBuf {
         let home =
