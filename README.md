@@ -92,7 +92,7 @@ It has been used by hand in Zed and in Intelligent Terminal on Windows, and ever
 
 ## Status
 
-Version 1.4.1 (2026-12-13) does everything the Python version did, and more; [docs/FEATURES.md](docs/FEATURES.md) lists what is built. Next:
+Version 1.5.0 (2026-12-15) does everything the Python version did, and more; [docs/FEATURES.md](docs/FEATURES.md) lists what is built. Next:
 
 - [x] 1.1.0: the embedding framework, `agent86-core`, a library for building your own agents on agent86's harness, with everything 1.0.24 has, on crates.io (see [ADR 0003](docs/adr/0003-embeddable-agent-api.md))
 - [x] 1.2.0 to 1.2.3: agent86UI, interactive UI the agent draws (forms, choices, confirmations) in Google's A2UI 1.0 format: for embedders and the desktop app in 1.2.0, the terminal interface in 1.2.1, ACP clients in 1.2.3 (1.2.0 released 2026-11-22: the `agent86-ui` crate and agent86UI in the embedding API; 1.2.1 released 2026-11-22: forms the agent draws in the terminal interface; 1.2.3 released 2026-11-26: ACP clients that render A2UI, and surfaces drawn elsewhere as text for the rest; see [docs/agent86ui.md](docs/agent86ui.md) and [ADR 0005](docs/adr/0005-agent86ui-a2ui.md))
@@ -101,7 +101,7 @@ Version 1.4.1 (2026-12-13) does everything the Python version did, and more; [do
 - [x] 1.3.0: a turn that stopped partway (a provider error, a limit, a cancel, a closed tab, a process that died) continued from its last step with `run --continue`, `/continue` in the terminal and editors, or `Agent::continue_turn`, its budget carried over and its approvals asked again (released 2026-12-01; see [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md))
 - [x] 1.4.0: local models, faster: every request starts with what the one before it sent, so a local server's prompt cache holds and a long session no longer reads its whole conversation again at every turn, plus `[providers.ollama] think` to set how much a thinking model thinks (released 2026-12-04; see [docs/releases/v1.4.0.md](docs/releases/v1.4.0.md))
 - [x] 1.4.1: `AgentBuilder::context_sizing` in the embedding API, so a program that embeds agent86 can send older tool results whole, and serde_json updated past three advisories (released 2026-12-13; see [docs/releases/v1.4.1.md](docs/releases/v1.4.1.md))
-- [ ] 1.5.0: scheduled jobs, which the agent schedules for itself and a per-user OS timer runs with no session open, pausing at an approval instead of failing (built 2026-12-14, not yet released; see [docs/FEATURES.md](docs/FEATURES.md#scheduled-jobs), [docs/scheduling.md](docs/scheduling.md), and [ADR 0007](docs/adr/0007-scheduled-jobs.md))
+- [x] 1.5.0: scheduled jobs, which the agent schedules for itself and a per-user OS timer runs with no session open, pausing at an approval instead of failing (released 2026-12-15; see [docs/releases/v1.5.0.md](docs/releases/v1.5.0.md) and [ADR 0007](docs/adr/0007-scheduled-jobs.md))
 - [ ] 1.5.1: vault secrets (`${secret:NAME}`) in MCP server settings (planned; the release roadmap is in [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md))
 - [ ] 1.6.0 and 1.6.1: Python and TypeScript bindings for the library, as `agent86-core` on PyPI and `@maetek/agent86-core` on npm (planned, see [ADR 0004](docs/adr/0004-python-and-typescript-bindings.md))
 

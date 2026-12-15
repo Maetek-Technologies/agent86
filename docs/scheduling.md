@@ -1,6 +1,6 @@
 # Scheduled jobs: the agent schedules work for itself
 
-**Status:** built 2026-12-14 (slices 1 to 9 below), not yet released; the
+**Status:** built 2026-12-14 (slices 1 to 9 below), released in 1.5.0 on 2026-12-15; the
 decisions are recorded in [ADR 0007](adr/0007-scheduled-jobs.md), and what
 was left out is listed under slice 9. Targeted for **1.5.0**, a minor
 release, together with parking at an approval, on checkpointing tier 2
