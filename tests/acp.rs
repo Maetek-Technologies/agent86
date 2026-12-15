@@ -108,12 +108,13 @@ impl Workspace {
     /// Pipe `input` in, close stdin, and collect everything.
     fn run(&self, args: &[&str], input: &str) -> Output {
         let mut child = self.command(args).spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(input.as_bytes())
-            .unwrap();
+        // A command that fails early (a broken config, say) can exit before it
+        // reads its input; the write then meets a closed pipe, which is not the
+        // test's failure. Anything else is.
+        let written = child.stdin.take().unwrap().write_all(input.as_bytes());
+        if let Err(error) = written {
+            assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe, "{error}");
+        }
         child.wait_with_output().unwrap()
     }
 
@@ -608,7 +609,10 @@ fn a_broken_config_keeps_stdout_clean() {
         "[model\n",
     )
     .unwrap();
-    let output = workspace.run(&["acp"], &format!("{INITIALIZE}\n"));
+    // More input than a pipe buffers, so the write always meets the pipe the
+    // exiting process closed, which `run` must take in its stride.
+    let padding = "\n".repeat(1 << 20);
+    let output = workspace.run(&["acp"], &format!("{INITIALIZE}\n{padding}"));
     // The error is on stderr as for every command, and nothing reaches stdout.
     assert!(!output.status.success());
     assert!(output.stdout.is_empty(), "{output:?}");
