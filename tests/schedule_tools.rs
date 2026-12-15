@@ -8,7 +8,10 @@ mod support;
 
 use agent86::agent::Harness;
 use agent86::approval::{ApprovalGate, ApprovalPreview, ApprovalPrompt};
-use agent86::config::{AgentsConfig, CompactionMode, EgressMode, IngressMode, LimitsConfig};
+use agent86::config::{
+    AgentsConfig, CompactionMode, EgressMode, IngressMode, LimitsConfig, ObservabilityConfig,
+    RedactMode,
+};
 use agent86::guardrails::Guardrails;
 use agent86::observability::Recorder;
 use agent86::provider::openai::{OpenAiConfig, OpenAiProvider};
@@ -37,6 +40,16 @@ impl Dirs {
 
     fn workspace(&self) -> PathBuf {
         std::fs::canonicalize(self.0.join("workspace")).unwrap()
+    }
+
+    /// The trace's events of `kind`.
+    fn events(&self, kind: &str) -> Vec<Value> {
+        std::fs::read_to_string(self.0.join("traces").join("trace.jsonl"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["kind"] == kind)
+            .collect()
     }
 
     fn store(&self) -> Scheduler {
@@ -131,6 +144,17 @@ fn harness(server: &MockServer, dirs: &Dirs, gate: ApprovalGate) -> Harness {
             dirs.store(),
             Some(dirs.0.join("home").join(".agent86").join("config.toml")),
             60,
+            Some(Arc::new(Recorder::from_config(&ObservabilityConfig {
+                trace: true,
+                path: dirs.0.join("traces").display().to_string(),
+                otel: false,
+                otel_exporter: Default::default(),
+                otel_endpoint: None,
+                redact: RedactMode::Secrets,
+                max_field_chars: 2000,
+                max_trace_bytes: 0,
+                keep_traces: 5,
+            }))),
         )
         .unwrap();
     harness
@@ -243,6 +267,13 @@ async fn creating_a_job_is_asked_even_under_auto_and_lands_in_the_store() {
     );
     assert_eq!(job.project, ProjectState::None);
     assert!(job.next_fire.is_some());
+
+    let created = dirs.events("job_created");
+    assert_eq!(created.len(), 1);
+    assert_eq!(created[0]["job_id"], job.id.as_str());
+    assert_eq!(created[0]["session"], state.session_id.as_str());
+    assert_eq!(created[0]["approval"], "ask");
+    assert_eq!(created[0]["by"], "model");
 }
 
 #[tokio::test]
@@ -482,6 +513,9 @@ async fn list_and_cancel_see_only_this_workspaces_jobs() {
     }
     let cancelled = harness.registry.dispatch(&ours_call, &harness.context);
     assert_eq!(cancelled.content, format!("Cancelled {ours}."));
+    let traced = dirs.events("job_cancelled");
+    assert_eq!(traced.len(), 1);
+    assert_eq!(traced[0]["job_id"], ours.as_str());
     let left: Vec<String> = dirs
         .store()
         .load()

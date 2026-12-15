@@ -56,6 +56,8 @@ pub struct ScheduleAccess {
     registry: super::ToolRegistry,
     /// The session the current turn runs in; set as each turn starts.
     session_id: Mutex<String>,
+    /// Where `job_created` and `job_cancelled` go.
+    recorder: Option<Arc<crate::observability::Recorder>>,
 }
 
 impl std::fmt::Debug for ScheduleAccess {
@@ -83,6 +85,19 @@ impl ScheduleAccess {
             guardrails,
             registry,
             session_id: Mutex::new(String::new()),
+            recorder: None,
+        }
+    }
+
+    /// Record `job_created` and `job_cancelled` with `recorder`.
+    pub fn with_recorder(mut self, recorder: Arc<crate::observability::Recorder>) -> Self {
+        self.recorder = Some(recorder);
+        self
+    }
+
+    fn record(&self, kind: &str, fields: Vec<(&str, Value)>) {
+        if let Some(recorder) = &self.recorder {
+            recorder.event(&self.session(), kind, fields);
         }
     }
 
@@ -488,10 +503,20 @@ impl Tool for ScheduleCreateTool {
         };
         let next = job.next_fire;
         let schedule = describe_schedule(&job.schedule);
+        let approval = job.approval;
         let id = access
             .store
             .add(job)
             .map_err(|error| ToolError::raised("OSError", error.to_string()))?;
+        access.record(
+            "job_created",
+            vec![
+                ("job_id", json!(id)),
+                ("schedule", json!(schedule)),
+                ("approval", json!(approval.as_str())),
+                ("by", json!("model")),
+            ],
+        );
         let next = next.map_or_else(String::new, |at| format!(", first run at {at}"));
         Ok(success(
             self.name(),
@@ -594,7 +619,13 @@ impl Tool for ScheduleCancelTool {
             })
             .map_err(|error| ToolError::raised("OSError", error.to_string()))?;
         Ok(match removed {
-            Some(job) => success(self.name(), format!("Cancelled {}.", job.id)),
+            Some(job) => {
+                access.record(
+                    "job_cancelled",
+                    vec![("job_id", json!(job.id)), ("by", json!("model"))],
+                );
+                success(self.name(), format!("Cancelled {}.", job.id))
+            }
             None => failure(self.name(), format!("{} is already gone.", job.id)),
         })
     }
@@ -681,12 +712,14 @@ impl crate::agent::Harness {
     /// Offer the schedule tools on `store` (beyond Python; `docs/scheduling.md`).
     /// Called by the surfaces where a user works: never for a job run, so a job
     /// cannot make jobs. `user_config` is the user's config file, read for the
-    /// project's trust state a job records; `min_every_s` is the tick.
+    /// project's trust state a job records; `min_every_s` is the tick;
+    /// `recorder` gets `job_created` and `job_cancelled`.
     pub fn attach_schedule(
         &mut self,
         store: Scheduler,
         user_config: Option<PathBuf>,
         min_every_s: u64,
+        recorder: Option<Arc<crate::observability::Recorder>>,
     ) -> Result<(), String> {
         for tool in [
             Box::new(ScheduleCreateTool) as Box<dyn Tool>,
@@ -697,13 +730,17 @@ impl crate::agent::Harness {
                 self.registry.register(tool)?;
             }
         }
-        self.context.schedule = Some(Arc::new(ScheduleAccess::new(
+        let mut access = ScheduleAccess::new(
             store,
             user_config,
             min_every_s,
             self.guardrails.clone(),
             self.registry.clone(),
-        )));
+        );
+        if let Some(recorder) = recorder {
+            access = access.with_recorder(recorder);
+        }
+        self.context.schedule = Some(Arc::new(access));
         Ok(())
     }
 }

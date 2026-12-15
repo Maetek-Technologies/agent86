@@ -1,5 +1,5 @@
 //! Running scheduled jobs, beyond Python ([docs/scheduling.md](../docs/scheduling.md),
-//! decisions 2, 4, 5, 6, 8, and 9; 1.5.0, slices 2 to 4).
+//! decisions 2, 4, 5, 6, 8, and 9; 1.5.0, slices 2 to 4 and 6).
 //!
 //! A run is an ordinary agent86 turn in a fresh session, built by
 //! [`setup::assemble_in`](crate::setup::assemble_in) for the job's workspace with
@@ -32,11 +32,13 @@
 //! step run, and the run is recorded `parked`, with its question. The job does
 //! not fire again until the run is continued (`agent86 schedule continue` at a
 //! terminal, which asks the question, or any surface's tier-2 continue) or a
-//! tick finds it parked longer than [`DEFAULT_PARK_EXPIRY_H`], which answers the
+//! tick finds it parked longer than `[schedule] park_expiry_h`, which answers the
 //! step as declined and records the run `expired`.
 
 use crate::agent::{CancelToken, Harness, HarnessError};
-use crate::config::{load_config, ConfigPaths, Overrides};
+use crate::config::{
+    load_config, Config, ConfigError, ConfigPaths, ObservabilityConfig, Overrides, ScheduleConfig,
+};
 use crate::schedule::{
     clip_output, Job, ProjectState, RunLock, RunRecord, RunStatus, Scheduler, StoreError,
 };
@@ -52,16 +54,67 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// How often scheduled jobs are checked, until `[schedule] tick_s` (slice 6).
-pub const DEFAULT_TICK_S: u64 = 60;
+/// The most the run log grows before it is moved to `<log>.1` and started again.
+pub const MAX_LOG_BYTES: u64 = 1_000_000;
 
-/// How late a one-shot may still fire, until `[schedule] grace_s` (slice 6): an
-/// hour, so a laptop woken soon after the time still runs it.
-pub const DEFAULT_GRACE_S: u64 = 60 * 60;
+/// The run log (`[schedule] log`, decision 2): one line for each run and each
+/// thing a tick did, appended by whichever process did it, so it reads the same
+/// on every OS whatever a service manager does with output. Never a run's
+/// output, only what happened; best effort, since a log that cannot be written
+/// must not stop a run.
+#[derive(Debug, Clone, Default)]
+pub struct RunLog {
+    path: Option<PathBuf>,
+}
 
-/// How long a parked run waits for the user, until `[schedule] park_expiry_h`
-/// (slice 6): three days.
-pub const DEFAULT_PARK_EXPIRY_H: u64 = 72;
+impl RunLog {
+    /// The log at `path`; `None` writes nothing.
+    pub fn at(path: Option<PathBuf>) -> Self {
+        Self { path }
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Append `line`, stamped with `now`, on one line, redacted.
+    pub fn write(&self, now: Timestamp, line: &str) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        let line = crate::secrets::redact(&line.replace(['\n', '\r'], " "), &[]);
+        if std::fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_LOG_BYTES) {
+            let mut old = path.as_os_str().to_owned();
+            old.push(".1");
+            let _ = std::fs::rename(path, old);
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        if let Ok(mut file) = options.open(path) {
+            use std::io::Write as _;
+            let _ = writeln!(file, "{now} {line}");
+        }
+    }
+}
+
+/// `path` with a leading `~` meaning `home`, as the config writes it.
+fn under(home: &Path, path: &str) -> PathBuf {
+    match path.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            let mut expanded = home.to_owned();
+            for part in rest.split(['/', '\\']).filter(|part| !part.is_empty()) {
+                expanded.push(part);
+            }
+            expanded
+        }
+        _ => PathBuf::from(path),
+    }
+}
 
 /// Why the run fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,10 +164,11 @@ pub struct Runner {
     pub store: Scheduler,
     /// The home directory whose `.agent86/config.toml` is the user layer.
     pub home: PathBuf,
-    /// How late a one-shot may fire ([`DEFAULT_GRACE_S`]).
-    pub grace_s: u64,
-    /// How long a parked run waits ([`DEFAULT_PARK_EXPIRY_H`]).
-    pub park_expiry_h: u64,
+    /// `[schedule]`, from the user's file.
+    pub settings: ScheduleConfig,
+    /// Where the runner's own trace events go (`[observability]`, the user's).
+    observability: ObservabilityConfig,
+    pub log: RunLog,
     pub stop: Stop,
 }
 
@@ -152,20 +206,56 @@ struct Prepared {
 }
 
 impl Runner {
-    /// The runner for `home`'s store and user config.
-    pub fn under_home(home: &Path) -> Self {
+    /// The runner for `home`, with `config`'s `[schedule]` and `[observability]`
+    /// (the user's file's: a project file never sets `[schedule]`).
+    pub fn with_config(home: &Path, config: &Config) -> Self {
+        let settings = config.schedule.clone();
+        let log = (!settings.log.trim().is_empty()).then(|| under(home, settings.log.trim()));
         Self {
-            store: Scheduler::under_home(home),
+            store: Scheduler::at(under(home, &settings.path)),
             home: home.to_owned(),
-            grace_s: DEFAULT_GRACE_S,
-            park_expiry_h: DEFAULT_PARK_EXPIRY_H,
+            observability: config.observability.clone(),
+            log: RunLog::at(log),
+            settings,
             stop: Stop::default(),
         }
     }
 
-    /// The runner for the user's own store and home.
-    pub fn for_user() -> Option<Self> {
+    /// The runner for `home`, with the user config under it.
+    pub fn under_home(home: &Path) -> Result<Self, ConfigError> {
+        let paths = ConfigPaths {
+            user: Some(home.join(".agent86").join("config.toml")),
+            // No project: the runner is the user's, whichever directory it runs in.
+            project: home.join(".agent86").join(".no-project.toml"),
+            project_trust: crate::config::ProjectTrust::Restricted,
+        };
+        let config = load_config(&paths, &Overrides::default())?;
+        Ok(Self::with_config(home, &config))
+    }
+
+    /// The runner for the user's own home, or `None` when there is none.
+    pub fn for_user() -> Option<Result<Self, ConfigError>> {
         crate::config::home_dir().map(|home| Self::under_home(&home))
+    }
+
+    /// Log and trace a job the user cancelled (`agent86 schedule cancel`).
+    pub fn cancelled(&self, id: &str) {
+        self.log
+            .write(Timestamp::now(), &format!("{id} cancelled by the user"));
+        self.record(
+            None,
+            "job_cancelled",
+            vec![("job_id", json!(id)), ("by", json!("user"))],
+        );
+    }
+
+    /// Record one of the runner's own trace events (redacted like every other).
+    fn record(&self, session: Option<&str>, kind: &str, fields: Vec<(&str, serde_json::Value)>) {
+        crate::observability::Recorder::from_config(&self.observability).event(
+            session.unwrap_or("schedule"),
+            kind,
+            fields,
+        );
     }
 
     /// The config paths a run of a job in `workspace` reads.
@@ -188,8 +278,8 @@ impl Runner {
             });
         };
         let mut report = TickReport::default();
-        let grace_s = self.grace_s;
-        let expiry = self.park_expiry_h;
+        let grace_s = self.settings.grace_s;
+        let expiry = self.settings.park_expiry_h;
         let expiry_note = expired_note(expiry);
         let expire_after = jiff::SignedDuration::from_hours(expiry.min(i64::MAX as u64) as i64);
         let mut expired = Vec::new();
@@ -265,6 +355,7 @@ impl Runner {
         for (job, session) in expired {
             self.decline_session(&job, &session, &expiry_note);
         }
+        self.note_pass(&report, now);
         for (id, next) in due {
             if self.stop.requested() {
                 break;
@@ -316,7 +407,60 @@ impl Runner {
                 self.fresh_turn(&job, prepared, &mut state)
             }
         };
-        self.finish(id, started, ended, now)
+        let record = self.finish(id, started, ended, now)?;
+        let how = match fire {
+            Fire::Now => "ran by hand",
+            Fire::Scheduled { .. } => "ran",
+        };
+        self.log_run(id, how, &record);
+        Ok(record)
+    }
+
+    /// The run log's line for a run that ended.
+    fn log_run(&self, id: &str, how: &str, record: &RunRecord) {
+        let session = record.session_id.as_deref().unwrap_or("-");
+        let cost = record
+            .cost_usd
+            .filter(|cost| *cost > 0.0)
+            .map_or_else(String::new, |cost| format!(", ${cost:.4}"));
+        self.log.write(
+            record.ended_at.unwrap_or(record.started_at),
+            &format!(
+                "{id} {how}: {} (session {session}{cost})",
+                record.status.as_str()
+            ),
+        );
+    }
+
+    /// The run log's lines and the trace events for what a pass found, besides
+    /// the runs it made.
+    fn note_pass(&self, report: &TickReport, now: Timestamp) {
+        let jobs = self.store.load().unwrap_or_default();
+        let session_of = |id: &str| {
+            jobs.iter()
+                .find(|job| job.id == id)
+                .and_then(|job| job.last_run.as_ref())
+                .and_then(|run| run.session_id.clone())
+        };
+        for (ids, kind, line) in [
+            (
+                &report.interrupted,
+                "job_interrupted",
+                "its last run's process ended while it ran; `agent86 schedule continue` continues it",
+            ),
+            (
+                &report.expired,
+                "job_expired",
+                "its parked run waited too long and expired; its step was declined",
+            ),
+            (&report.missed, "job_missed", "missed its time, and is disabled"),
+            (&report.held, "job_skipped", "skipped, its last run is waiting for the user"),
+        ] {
+            for id in ids {
+                self.log.write(now, &format!("{id} {line}"));
+                self.record(session_of(id).as_deref(), kind, vec![("job_id", json!(id))]);
+            }
+        }
     }
 
     /// Continue job `id`'s last run (`agent86 schedule continue`): one that was
@@ -410,15 +554,17 @@ impl Runner {
         self.stop.watch(None);
         save(store.as_ref(), &state);
         let ended = self.ended(&job, &harness, &state, result);
-        self.finish(id, started, ended, now)
+        let record = self.finish(id, started, ended, now)?;
+        self.log_run(id, "continued", &record);
+        Ok(record)
     }
 
     /// The daemon (`agent86 schedule daemon`): a tick, then sleep until the next
-    /// fire or `tick_s`, whichever is sooner, until a stop is requested. `notice`
+    /// fire or `[schedule] tick_s`, whichever is sooner, until a stop is requested. `notice`
     /// hears about each pass that did something, and about a pass that failed (a
     /// store mid-edit, say), after which the daemon carries on at the next tick.
-    pub fn daemon(&self, tick_s: u64, mut notice: impl FnMut(Result<&TickReport, &StoreError>)) {
-        let tick = Duration::from_secs(tick_s.max(1));
+    pub fn daemon(&self, mut notice: impl FnMut(Result<&TickReport, &StoreError>)) {
+        let tick = Duration::from_secs(self.settings.tick_s());
         while !self.stop.requested() {
             let wake = match self.tick(Timestamp::now()) {
                 Ok(report) => {
@@ -438,6 +584,8 @@ impl Runner {
                     self.next_wake().map_or(soonest, |wait| wait.min(soonest))
                 }
                 Err(error) => {
+                    self.log
+                        .write(Timestamp::now(), &format!("a pass failed: {error}"));
                     notice(Err(&error));
                     tick
                 }
@@ -538,9 +686,15 @@ impl Runner {
                 Some(Arc::clone(specialty))
             }
         };
-        if let (None, Some(model)) = (&job.model, specialty.as_ref().and_then(|s| s.model.clone()))
-        {
-            config.model.default = model;
+        // The job's model, else its specialty's, else `[schedule] default_model`,
+        // else `[model] default`.
+        if job.model.is_none() {
+            let default = self.settings.default_model.trim();
+            if let Some(model) = specialty.as_ref().and_then(|s| s.model.clone()) {
+                config.model.default = model;
+            } else if !default.is_empty() {
+                config.model.default = default.to_owned();
+            }
         }
 
         let assembly =
@@ -612,6 +766,14 @@ impl Runner {
             (Ok(_), Some(parked)) => (RunStatus::Parked, parked.question.clone()),
             _ => self.status_of(harness, state, &result),
         };
+        if let Some(parked) = parked {
+            harness.recorder.event(
+                &state.session_id,
+                "job_parked",
+                vec![("job_id", json!(job.id)), ("tool", json!(parked.tool))],
+            );
+        }
+        let turn = state.last_turn.as_ref();
         harness.recorder.event(
             &state.session_id,
             "job_run",
@@ -619,6 +781,14 @@ impl Runner {
                 ("job_id", json!(job.id)),
                 ("status", json!(status.as_str())),
                 ("steps", json!(state.step_count())),
+                (
+                    "input_tokens",
+                    json!(turn.map_or(0, |turn| turn.input_tokens)),
+                ),
+                (
+                    "output_tokens",
+                    json!(turn.map_or(0, |turn| turn.output_tokens)),
+                ),
                 ("cost_usd", json!(cost_usd.unwrap_or(0.0))),
             ],
         );

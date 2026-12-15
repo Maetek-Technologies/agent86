@@ -1326,6 +1326,23 @@ impl Repl {
                 assembly.remembered_secrets.join(", ")
             ));
         }
+        // Beyond Python: scheduled jobs not seen before, runs since the last
+        // look, and runs waiting (docs/scheduling.md). Only for someone at a
+        // terminal, since telling it marks it told.
+        let at_terminal = {
+            use std::io::IsTerminal as _;
+            std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+        };
+        if at_terminal && repl.config.schedule.enabled {
+            if let Some(home) = crate::config::home_dir() {
+                let runner = crate::schedule_run::Runner::with_config(&home, &repl.config);
+                notes.extend(crate::schedule_note::startup_note(
+                    &runner.store,
+                    &crate::schedule_note::seen_file(&home),
+                    jiff::Timestamp::now(),
+                ));
+            }
+        }
         notes.push(format!("session {}", repl.state.session_id));
         repl.startup_notes = notes;
         repl
