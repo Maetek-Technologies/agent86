@@ -111,6 +111,15 @@ output = "final"
 command = ""
 max_attempts = 2
 
+[schedule]
+enabled = true
+path = "~/.agent86/schedule.json"
+tick_s = 60
+grace_s = 3600
+park_expiry_h = 72
+log = "~/.agent86/schedule.log"
+default_model = ""
+
 [guardrails]
 approval = "ask"
 ingress = "warn"
@@ -176,6 +185,9 @@ pub struct Config {
     pub run: RunConfig,
     /// The verification gate (`[verify]`, beyond Python; `crate::verify`).
     pub verify: VerifyConfig,
+    /// Scheduled jobs (`[schedule]`, beyond Python; `docs/scheduling.md`), read
+    /// from the user's file only ([`USER_ONLY`]).
+    pub schedule: ScheduleConfig,
     /// Every layer merged, before deserializing; `/config` shows it.
     #[serde(skip)]
     pub table: Table,
@@ -417,6 +429,47 @@ pub struct SkillsConfig {
     pub enabled: bool,
     /// Extra directories searched after the project's and the user's.
     pub paths: Vec<String>,
+}
+
+/// `[schedule]`: scheduled jobs (beyond Python; `docs/scheduling.md`). Jobs and
+/// the runner are the user's, whatever directory a session runs in, so a project
+/// file never sets these ([`USER_ONLY`]).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ScheduleConfig {
+    /// Off: the schedule tools are not offered, and `schedule tick`, `daemon`,
+    /// `run`, and `continue` run nothing.
+    pub enabled: bool,
+    /// The job store.
+    pub path: String,
+    /// How often jobs are checked, in seconds; also the shortest `every`.
+    pub tick_s: u64,
+    /// How late a one-shot may still fire, in seconds.
+    pub grace_s: u64,
+    /// How long a parked run waits for the user, in hours.
+    pub park_expiry_h: u64,
+    /// The run log, appended to by every tick and run; blank turns it off.
+    pub log: String,
+    /// The model for jobs that name none (and whose specialty names none);
+    /// blank means `[model] default`.
+    pub default_model: String,
+}
+
+impl ScheduleConfig {
+    /// The shortest tick honoured: a tick of 0 would spin.
+    pub fn tick_s(&self) -> u64 {
+        self.tick_s.max(1)
+    }
+}
+
+/// Sections only the user's file may set: a project file's are dropped, trusted
+/// or not, and never count as needing trust.
+pub const USER_ONLY: &[&str] = &["schedule"];
+
+/// Drop the [`USER_ONLY`] sections from a project layer.
+pub fn drop_user_only(layer: &mut Table) {
+    for key in USER_ONLY {
+        layer.remove(*key);
+    }
 }
 
 /// `[agents]`: sub-agent spawning through the `delegate` tool.
@@ -951,6 +1004,9 @@ pub fn load_config(paths: &ConfigPaths, overrides: &Overrides) -> Result<Config,
     let files = paths.user.iter().chain(std::iter::once(&paths.project));
     for path in files {
         let mut layer = normalize(read_toml(path)?);
+        if path == &paths.project {
+            drop_user_only(&mut layer);
+        }
         if path == &paths.project && paths.project_trust == ProjectTrust::Restricted {
             untrusted = crate::trust::take_untrusted(&mut layer)
                 .into_iter()
@@ -1141,6 +1197,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn schedule_settings_default_and_come_from_the_users_file_only() {
+        let dir = temp_dir("schedule");
+        let paths = paths_in(&dir);
+        let config = load_config(&paths, &Overrides::default()).unwrap();
+        assert!(config.schedule.enabled);
+        assert_eq!(config.schedule.path, "~/.agent86/schedule.json");
+        assert_eq!(
+            (
+                config.schedule.tick_s,
+                config.schedule.grace_s,
+                config.schedule.park_expiry_h
+            ),
+            (60, 3600, 72)
+        );
+        assert_eq!(config.schedule.log, "~/.agent86/schedule.log");
+        assert_eq!(config.schedule.default_model, "");
+
+        std::fs::write(
+            paths.user.as_ref().unwrap(),
+            "[schedule]\ntick_s = 0\npark_expiry_h = 1\n",
+        )
+        .unwrap();
+        // A project file's, trusted or not, is dropped, and never asks for trust.
+        let project = "[schedule]\nenabled = false\npath = \"/tmp/elsewhere.json\"\n";
+        std::fs::write(&paths.project, project).unwrap();
+        let config = load_config(&paths, &Overrides::default()).unwrap();
+        assert!(config.schedule.enabled);
+        assert_eq!(config.schedule.path, "~/.agent86/schedule.json");
+        assert_eq!(config.schedule.park_expiry_h, 1);
+        assert_eq!(config.schedule.tick_s(), 1, "a zero tick would spin");
+        let mut restricted = paths.clone();
+        restricted.project_trust = ProjectTrust::Restricted;
+        let config = load_config(&restricted, &Overrides::default()).unwrap();
+        assert!(config.schedule.enabled);
+        assert!(config.untrusted.is_empty(), "{:?}", config.untrusted);
+        assert!(crate::trust::file_state(&restricted).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -117,6 +117,29 @@ impl Home {
         output_of(command).await
     }
 
+    /// Replace the user's file's extra settings with `extra` (after the provider).
+    fn add_user_config(&self, extra: &str) {
+        let path = self.agent86_dir().join("config.toml");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let base = text.split("\n# extra\n").next().unwrap().to_owned();
+        std::fs::write(&path, format!("{base}\n# extra\n{extra}")).unwrap();
+    }
+
+    /// The run log.
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.agent86_dir().join("schedule.log")).unwrap_or_default()
+    }
+
+    /// The trace's events of `kind`.
+    fn trace(&self, kind: &str) -> Vec<Value> {
+        let text = std::fs::read_to_string(self.agent86_dir().join("traces").join("trace.jsonl"))
+            .unwrap_or_default();
+        text.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|event| event["kind"] == kind)
+            .collect()
+    }
+
     fn trace_kinds(&self) -> Vec<Value> {
         let text = std::fs::read_to_string(self.agent86_dir().join("traces").join("trace.jsonl"))
             .unwrap_or_default();
@@ -566,6 +589,72 @@ async fn a_one_shot_fires_within_its_grace_window_and_is_missed_after_it() {
     assert_eq!(job["enabled"], false);
     assert!(job.get("next_fire").is_none());
     assert_eq!(server.requests().len(), 1, "a missed job is not run");
+
+    // Both are in the run log, and the miss is traced.
+    let log = home.log();
+    assert!(log.contains("job-0000abcd ran: ok (session "), "{log}");
+    assert!(
+        log.contains("job-0000abcd missed its time, and is disabled"),
+        "{log}"
+    );
+    assert!(home
+        .trace("job_missed")
+        .iter()
+        .any(|event| event["job_id"] == "job-0000abcd"));
+}
+
+#[tokio::test]
+async fn the_schedule_section_sets_the_default_model_and_can_turn_jobs_off() {
+    let server = MockServer::start(vec![
+        sse_text("From the default.", "stop"),
+        sse_text("A plain answer.", "stop"),
+    ])
+    .await;
+    let home = Home::new("section", &server);
+    home.add_user_config("[schedule]\ndefault_model = \"mock:other/model\"\n");
+    home.write_job(json!({}));
+    let output = home.run(&["schedule", "run", "job-0000abcd"]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(server.requests()[0].body["model"], "other/model");
+    let log = home.log();
+    assert!(
+        log.contains("job-0000abcd ran by hand: ok (session "),
+        "{log}"
+    );
+    // The run's usage is traced with it.
+    let run = &home.trace("job_run")[0];
+    assert_eq!(run["input_tokens"], 10);
+    assert_eq!(run["output_tokens"], 5);
+
+    home.add_user_config("[schedule]\nenabled = false\n");
+    let tick = home.run(&["schedule", "tick"]).await;
+    assert!(tick.status.success(), "the OS timer's tick is not an error");
+    assert!(text(&tick.stderr).contains("scheduled jobs are off ([schedule] enabled = false)"));
+    let run = home.run(&["schedule", "run", "job-0000abcd"]).await;
+    assert_eq!(run.status.code(), Some(1));
+    let listed = home.run(&["schedule", "list"]).await;
+    assert!(text(&listed.stdout).contains("job-0000abcd"));
+    // Nor is a session offered the tools.
+    let output = home.run_in_project(&["run", "hello"]).await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let offered = server.requests()[1].body["tools"].to_string();
+    assert!(!offered.contains("schedule_"), "{offered}");
+    assert!(home.log().contains("scheduled jobs are off"));
+}
+
+#[tokio::test]
+async fn a_project_files_schedule_section_is_ignored() {
+    let server = MockServer::start(vec![sse_text("Hello.", "stop")]).await;
+    let home = Home::new("project-section", &server);
+    let dir = home.project().join(".agent86");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), "[schedule]\nenabled = false\n").unwrap();
+    let output = home
+        .run_in_project(&["--trust-project", "run", "hello"])
+        .await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let offered = server.requests()[0].body["tools"].to_string();
+    assert!(offered.contains("schedule_create"), "{offered}");
 }
 
 #[tokio::test]

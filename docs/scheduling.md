@@ -853,7 +853,31 @@ has four items that touch this design:
    `created_by` records the session, set as each turn starts. Left for later:
    `job_created` and the other trace events (slice 6), `agent86 schedule add`,
    and changing a job (cancel and create again for now).
-6. **Config, trace events, the run log, and the start-up note.**
+6. **Config, trace events, the run log, and the start-up note.** *(Built
+   2026-12-14.)* `[schedule]`: `enabled`, `path`, `tick_s`, `grace_s`,
+   `park_expiry_h`, `log`, and `default_model` (the model for a job that names
+   none and whose specialty names none, before `[model] default`). The section
+   is read from the user's file only: a project file's is dropped, trusted or
+   not, and never makes the trust question ask (`config::USER_ONLY`), since
+   jobs and the runner are the user's whatever directory a session is in, and
+   a project could otherwise split a session's store from the one the timer
+   reads. `max_concurrent` is left out until per-job run locks exist, since 1
+   is its only value; `notify` comes with slice 7. Off, the tools are not
+   offered and `run`, `continue`, and `daemon` refuse; `tick` says so and
+   exits 0, since the OS timer calling it is not at fault. Trace events:
+   `job_created` and `job_cancelled` (from the tools, and `job_cancelled` from
+   `schedule cancel`), `job_run` with its tokens, `job_parked` with the tool,
+   and from a tick `job_missed`, `job_interrupted`, `job_expired`, and
+   `job_skipped`, each under the run's session, or `schedule` when there is
+   none. The run log (`~/.agent86/schedule.log` by default, mode 0600, moved
+   to `.1` past 1 MB) gets one line per run and per thing a tick found, never
+   a run's output; a busy run lock is not logged, since the daemon retries
+   every few seconds while a manual run goes. The start-up note
+   (`src/schedule_note.rs`), shown by the interface and the plain loop at a
+   terminal: each job not seen before, the runs that ended since the last
+   look, and each parked run with its question, every time until it is
+   answered; `~/.agent86/schedule-seen.json` remembers what was shown. The
+   tick checking the service entry's binary path comes with slice 8.
 7. **Desktop notifications** (`src/notify.rs`), with `notify` per job and
    in `[schedule]`. Tests: the command line per OS, and which statuses
    notify under each setting.

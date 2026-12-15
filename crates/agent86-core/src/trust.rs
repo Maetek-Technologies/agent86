@@ -66,6 +66,8 @@ const VALUE_CHARS: usize = 160;
 /// Take the settings that need trust out of a (normalized) project layer, as
 /// `(dotted key, value)` leaves in file order. What stays is safe to merge.
 pub fn take_untrusted(layer: &mut Table) -> Vec<(String, Value)> {
+    // Never applied from a project file, so never a reason to ask for trust.
+    crate::config::drop_user_only(layer);
     let mut taken = Vec::new();
     take_from(layer, "", &mut taken);
     taken

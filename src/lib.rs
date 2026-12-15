@@ -17,6 +17,7 @@ pub mod history;
 pub mod keys;
 pub mod mentions;
 pub mod repl;
+pub mod schedule_note;
 pub mod schedule_run;
 pub mod session_dirs;
 pub mod setup;

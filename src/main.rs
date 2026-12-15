@@ -1765,14 +1765,36 @@ fn persist(store: Option<&SessionStore>, state: &AgentState, as_json: bool, stde
 /// `agent86 schedule ...` (beyond Python). Jobs carry their own workspace, model,
 /// and approval mode, so the process's config and flags do not apply.
 fn schedule_command(command: ScheduleCommand, stderr: &Stderr) -> ExitCode {
-    let Some(runner) = agent86::schedule_run::Runner::for_user() else {
-        stderr.error("no home directory, so there is no job store");
-        return ExitCode::from(1);
-    };
     let fail = |error: &dyn std::fmt::Display| {
         stderr.error(&agent86::escape::show_controls(&error.to_string()));
         ExitCode::from(1)
     };
+    let runner = match agent86::schedule_run::Runner::for_user() {
+        Some(Ok(runner)) => runner,
+        Some(Err(error)) => return fail(&error),
+        None => {
+            stderr.error("no home directory, so there is no job store");
+            return ExitCode::from(1);
+        }
+    };
+    // Off, nothing runs; the jobs can still be listed, shown, and cancelled.
+    let runs = matches!(
+        command,
+        ScheduleCommand::Run { .. }
+            | ScheduleCommand::Continue { .. }
+            | ScheduleCommand::Tick
+            | ScheduleCommand::Daemon
+    );
+    if runs && !runner.settings.enabled {
+        const OFF: &str = "scheduled jobs are off ([schedule] enabled = false)";
+        runner.log.write(jiff::Timestamp::now(), OFF);
+        // The OS timer's tick is not an error: it just has nothing to do.
+        if matches!(command, ScheduleCommand::Tick) {
+            stderr.dim(OFF);
+            return ExitCode::SUCCESS;
+        }
+        return fail(&OFF);
+    }
     match command {
         ScheduleCommand::List => {
             let jobs = match runner.store.load() {
@@ -1831,6 +1853,7 @@ fn schedule_command(command: ScheduleCommand, stderr: &Stderr) -> ExitCode {
         },
         ScheduleCommand::Cancel { id } => match runner.store.remove(&id) {
             Ok(Some(job)) => {
+                runner.cancelled(&job.id);
                 stderr.dim(&format!("cancelled {}", job.id));
                 ExitCode::SUCCESS
             }
@@ -1873,8 +1896,7 @@ fn schedule_command(command: ScheduleCommand, stderr: &Stderr) -> ExitCode {
                 "running scheduled jobs from {}; Ctrl+C stops",
                 runner.store.path().display()
             ));
-            let tick_s = agent86::schedule_run::DEFAULT_TICK_S;
-            runner.daemon(tick_s, |pass| match pass {
+            runner.daemon(|pass| match pass {
                 Ok(report) => report_tick(report, stderr),
                 Err(error) => stderr.warn(&agent86::escape::show_controls(&error.to_string())),
             });
