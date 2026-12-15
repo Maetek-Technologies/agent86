@@ -45,6 +45,7 @@ By default, every file write, command, and snippet asks for your approval before
 - **MCP.** Servers over stdio, streamable HTTP, or SSE, with their tools behind the same approvals.
 - **Sessions and memory.** Every run is a session you can resume, and long-term memory is embedded locally.
 - **Guardrails and secrets.** Prompts, answers, and tool output are scanned for injection and leaked data, and a secret you hand over in a masked prompt reaches the model only by name.
+- **Scheduled jobs.** Ask for work later or on a schedule ("every weekday at 9"), and a per-user OS timer runs it with no session open; by default a job does its reading and waits for you before it changes anything.
 - **A flight recorder.** A redacted trace of every turn, model call, and tool call, exportable as OpenTelemetry.
 
 The full list, with the details and the config keys, is in [docs/FEATURES.md](docs/FEATURES.md).
@@ -100,7 +101,7 @@ Version 1.4.1 (2026-12-13) does everything the Python version did, and more; [do
 - [x] 1.3.0: a turn that stopped partway (a provider error, a limit, a cancel, a closed tab, a process that died) continued from its last step with `run --continue`, `/continue` in the terminal and editors, or `Agent::continue_turn`, its budget carried over and its approvals asked again (released 2026-12-01; see [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md))
 - [x] 1.4.0: local models, faster: every request starts with what the one before it sent, so a local server's prompt cache holds and a long session no longer reads its whole conversation again at every turn, plus `[providers.ollama] think` to set how much a thinking model thinks (released 2026-12-04; see [docs/releases/v1.4.0.md](docs/releases/v1.4.0.md))
 - [x] 1.4.1: `AgentBuilder::context_sizing` in the embedding API, so a program that embeds agent86 can send older tool results whole, and serde_json updated past three advisories (released 2026-12-13; see [docs/releases/v1.4.1.md](docs/releases/v1.4.1.md))
-- [ ] 1.5.0: scheduled jobs, which the agent schedules for itself and a per-user OS timer runs with no session open, pausing at an approval instead of failing (planned, see [docs/scheduling.md](docs/scheduling.md))
+- [ ] 1.5.0: scheduled jobs, which the agent schedules for itself and a per-user OS timer runs with no session open, pausing at an approval instead of failing (built 2026-12-14, not yet released; see [docs/FEATURES.md](docs/FEATURES.md#scheduled-jobs), [docs/scheduling.md](docs/scheduling.md), and [ADR 0007](docs/adr/0007-scheduled-jobs.md))
 - [ ] 1.5.1: vault secrets (`${secret:NAME}`) in MCP server settings (planned; the release roadmap is in [docs/PROJECT_PLAN.md](docs/PROJECT_PLAN.md))
 - [ ] 1.6.0 and 1.6.1: Python and TypeScript bindings for the library, as `agent86-core` on PyPI and `@maetek/agent86-core` on npm (planned, see [ADR 0004](docs/adr/0004-python-and-typescript-bindings.md))
 

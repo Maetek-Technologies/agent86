@@ -1,6 +1,8 @@
 # Scheduled jobs: the agent schedules work for itself
 
-**Status:** design, not yet implemented. Targeted for **1.5.0**, a minor
+**Status:** built 2026-12-14 (slices 1 to 9 below), not yet released; the
+decisions are recorded in [ADR 0007](adr/0007-scheduled-jobs.md), and what
+was left out is listed under slice 9. Targeted for **1.5.0**, a minor
 release, together with parking at an approval, on checkpointing tier 2
 (released in 1.3.0); decided 2026-12-14 (see the release roadmap in
 `docs/PROJECT_PLAN.md`). Earlier targets were 1.0.25 until 2026-11-19, 1.1.1
@@ -926,7 +928,16 @@ has four items that touch this design:
    `/usr/bin/true` (or `whoami.exe`), never the user's; it does not wait for
    a tick. Run live on macOS only; the systemd units and the Task Scheduler
    XML are not yet checked against a real systemd or Windows.
-9. **Docs, ADR 0007, and the plan.**
+9. **Docs, ADR 0007, and the plan.** *(Built 2026-12-14.)* ADR 0007 (the
+   decisions and the threat model of decision 6), the user's account in
+   `docs/FEATURES.md` ("Scheduled jobs"), the README, the plan, and
+   `CLAUDE.md`. Left out of 1.5.0, and listed in the plan's "Not
+   implemented": `agent86 schedule add` (decision 6's command for the user;
+   jobs come only from `schedule_create` so far), the `/schedule` panel,
+   `[schedule] max_concurrent` (one run at a time, as designed for the first
+   release, with no setting), parking a sub-agent's question (declined, as
+   decision 8's first slice says), and the heartbeat, which is still only
+   proposed.
 
 ## Testing strategy (matching the repo's conventions)
 
