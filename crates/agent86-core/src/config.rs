@@ -119,6 +119,7 @@ grace_s = 3600
 park_expiry_h = 72
 log = "~/.agent86/schedule.log"
 default_model = ""
+notify = "attention"
 
 [guardrails]
 approval = "ask"
@@ -452,6 +453,9 @@ pub struct ScheduleConfig {
     /// The model for jobs that name none (and whose specialty names none);
     /// blank means `[model] default`.
     pub default_model: String,
+    /// Which runs end in a desktop notification (`attention`, `always`, or
+    /// `never`), unless the job says otherwise.
+    pub notify: crate::schedule::Notify,
 }
 
 impl ScheduleConfig {
@@ -1216,6 +1220,7 @@ mod tests {
         );
         assert_eq!(config.schedule.log, "~/.agent86/schedule.log");
         assert_eq!(config.schedule.default_model, "");
+        assert_eq!(config.schedule.notify, crate::schedule::Notify::Attention);
 
         std::fs::write(
             paths.user.as_ref().unwrap(),

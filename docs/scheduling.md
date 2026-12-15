@@ -881,6 +881,23 @@ has four items that touch this design:
 7. **Desktop notifications** (`src/notify.rs`), with `notify` per job and
    in `[schedule]`. Tests: the command line per OS, and which statuses
    notify under each setting.
+   *(Built 2026-12-14.)* `[schedule] notify` (`attention` by default,
+   `always`, `never`) and a job's own `notify` (also a `schedule_create`
+   argument), which wins. `attention` is every end but `ok`: besides failed,
+   parked, and interrupted, as decided, also stopped (a limit, continuable),
+   expired, and missed, since each needs the user to look or act. Sent for
+   scheduled runs and for what a tick finds (interrupted, expired, missed),
+   never for `schedule run` or `continue`, whose user is watching. The text
+   never becomes script: `osascript` gets it as `argv` to a fixed AppleScript,
+   `notify-send` after `--`, and PowerShell through environment variables its
+   fixed script reads, under PowerShell's own application id (Windows shows
+   toasts only from a registered one). The title is the task, the body what
+   happened and the command that deals with it, on one line, cut at 240
+   characters. A notifier that is missing, fails, or takes over 15 seconds is
+   a run-log line. `AGENT86_NOTIFY_RECORD=<file>` records the commands
+   instead of running them, which the CLI tests set. Run live: none yet; the
+   macOS script was compiled with `osacompile`, and the Linux and Windows
+   commands are checked only as command lines.
 8. **`install-service`, `uninstall-service`, `status`** (`src/service.rs`).
    Tests: each OS's definition against a golden file on every platform (the
    binary path, `tick_s`, `PATH`, no key), the commands recorded by the fake
