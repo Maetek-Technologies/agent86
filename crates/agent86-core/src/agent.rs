@@ -41,7 +41,7 @@ use crate::provider::reasoning::REASONING_LOOP;
 use crate::provider::{Provider, ProviderError};
 use crate::pyjson::{python_float_repr, python_json_dumps};
 use crate::router::Router;
-use crate::session::{AgentState, OpenTurn};
+use crate::session::{AgentState, OpenTurn, ParkedCall};
 use crate::tools::{ToolContext, ToolRegistry};
 use crate::turn::TurnSummary;
 use crate::types::{
@@ -1014,6 +1014,18 @@ impl Harness {
                     .to_owned(),
             }));
         }
+        // A parked step is asked about again, so somebody has to be there.
+        if let Some(parked) = &open.parked {
+            if self.gate.parking()
+                || (!self.gate.can_ask() && self.gate.mode() == crate::types::ApprovalMode::Ask)
+            {
+                return Err(NotContinuable(format!(
+                    "the turn is waiting for approval of {} (parked at {}), and nobody can be \
+                     asked here; continue it at a terminal",
+                    parked.tool, parked.at
+                )));
+            }
+        }
         Ok(Continuation {
             open,
             goal_text,
@@ -1096,7 +1108,9 @@ impl Harness {
         let mut breaker = CircuitBreaker::new(&limits);
         let result = match start {
             Start::New(user_text) => {
-                // A new turn leaves any earlier one beyond continuing.
+                // A new turn leaves any earlier one beyond continuing; a parked
+                // step's calls are answered first, so the history stays valid.
+                decline_parked(state, "the user started a new turn instead");
                 state.open_turn = None;
                 let user_text = secrets.redact(user_text);
                 self.turn(
@@ -1279,6 +1293,8 @@ impl Harness {
         // Steps this run took, for the summary: a continued turn's earlier steps
         // count against its budget, not again in what this run reports.
         let base_steps = breaker.steps();
+        // A parked step to run before anything else (beyond Python).
+        let mut resumed: Option<(Step, Vec<ToolCall>)> = None;
         if continuing.is_none() {
             state.messages.push(message(Role::User, &noted));
             state.open_turn = Some(OpenTurn {
@@ -1288,6 +1304,17 @@ impl Harness {
                 agent: self.subagents.main_name(),
                 ..OpenTurn::default()
             });
+        } else if let Some(parked) = continuing.and_then(|c| c.open.parked.clone()) {
+            // Beyond Python: the step that parked runs now, its calls asked about
+            // on this surface's gate, before any model call.
+            if let Some(open) = state.open_turn.as_mut() {
+                open.parked = None;
+            }
+            resumed = parked_step(state);
+            emit(TurnEvent::Notice(&format!(
+                "[the step parked at {} for approval of {} is asked about again]\n",
+                parked.at, parked.tool
+            )));
         } else {
             let answered = answer_unrecorded(&mut state.messages, window.goal);
             if answered > 0 {
@@ -1322,427 +1349,456 @@ impl Harness {
         let mut stall = crate::stall::StallWatch::new(self.limits.stall_nudge);
 
         loop {
-            // Never start another model call once cancelled: that is the expensive,
-            // long-latency step the user is trying to escape.
-            if self.cancel.is_cancelled() {
-                self.cancelled(state, breaker.steps(), &mut emit);
-                return Ok(output);
-            }
-            // Beyond Python: the interface may offer to raise a spent budget.
-            if breaker.out_of_steps() {
-                match self.raise_limit(LimitKind::Steps, None, &sid, breaker.max_steps(), false) {
-                    Some(raised) => breaker.set_max_steps(raised),
-                    // Ctrl+C at the offer stops it and cancels the turn.
-                    None if self.cancel.is_cancelled() => {
-                        self.cancelled(state, breaker.steps(), &mut emit);
-                        return Ok(output);
-                    }
-                    None => {}
-                }
-            }
-            breaker.before_step()?;
-
-            // Compact before the request is built, so the model call sees the
-            // compacted history. Once per step, never nested.
-            window.continuation = continuation_start;
-            if let Some(compaction) = self
-                .compact_if_needed(state, summary, breaker, &mut window)
-                .await
+            let (mut step, tool_calls, repairs, step_budget) = if let Some((step, calls)) =
+                resumed.take()
             {
-                continuation_start = window.continuation;
-                // A failed summary says what fitting drops; a written one starts
-                // the count again.
-                window.trim_announced = compaction.summary.is_none();
-                // Said out loud: a conversation that quietly lost its oldest turns
-                // looks, from the user's seat, like a model that forgot.
-                emit(TurnEvent::Compacted {
-                    notice: &compaction.notice,
-                    summary: compaction.summary.as_deref(),
-                });
-            }
-
-            // The request's estimated size, for calibration, and the budget the
-            // step's results are capped against.
-            let estimated;
-            let step_budget;
-            let mut completion = {
                 let system = self.system_message();
-                // Under `run --agent`, only what the specialty may call is offered.
                 let tools = self.request_tools();
                 let budget = self.context_budget(&system, &tools);
-                step_budget = budget;
-                // Beyond Python: older results go as stubs once the window fills.
-                let sent = request_goal(&state.messages, window.goal, continued_note.as_deref());
-                let aged = self.request_view(&sent, budget);
-                self.announce_age(&sid, aged.aged, budget, &mut window);
-                let fitted = fit_pinned(&aged.messages, budget, Some(window.goal));
-                self.announce_trim(&sid, &fitted, budget, &mut window, &mut emit);
-                let mut request_messages = Vec::with_capacity(fitted.messages.len() + 1);
-                request_messages.push(system);
-                request_messages.extend(fitted.messages);
-                if std::mem::take(&mut ask_again) {
-                    request_messages.push(message(Role::User, ANSWER_PROMPT));
-                }
-                estimated = count_tokens(&request_messages) + count_spec_tokens(&tools);
-                let request = CompletionRequest {
-                    model: provider.model().to_owned(),
-                    messages: request_messages,
-                    tools,
-                    // Beyond Python: `run --agent`'s specialty, else the section's.
-                    temperature: request_temperature(
-                        provider.as_ref(),
-                        self.subagents.main().and_then(|main| main.2),
-                    ),
-                    max_tokens: Some(self.output_cap()),
-                    stream: true,
-                };
-                // GenAI semantic conventions where a name exists, `agent86.*` otherwise.
-                let mut span = self.tracer.start(
-                    "model_call",
-                    vec![
-                        ("gen_ai.system", json!(provider.name())),
-                        ("gen_ai.request.model", json!(provider.model())),
-                        ("agent86.step", json!(breaker.steps() + 1)),
-                    ],
-                );
-                let mut stream = provider.stream(request);
-                let mut completion = None;
-                let mut buffered = String::new();
-                // The model never saw a secret's value, but should it produce one
-                // anyway, it is not shown.
-                let mut redactor = StreamRedactor::default();
-                let mut thinking_redactor = StreamRedactor::default();
-                loop {
-                    // A long or stalled response stops mid-flight, not after it ends.
-                    // Dropping the stream drops the HTTP response.
-                    let next = tokio::select! {
-                        biased;
-                        () = self.cancel.cancelled() => None,
-                        delta = stream.next() => Some(delta),
-                    };
-                    let Some(Some(delta)) = next else { break };
-                    let delta = match delta {
-                        Ok(delta) => delta,
-                        Err(error) => {
-                            span.set(model_call_attributes(None));
-                            span.fail("ProviderError", &error.to_string());
-                            self.tracer.end(span);
-                            return Err(error.into());
-                        }
-                    };
-                    // Reasoning is shown only as it streams. Redact mode holds text
-                    // back until the guardrail has seen it, so it shows none.
-                    if !delta.thinking.is_empty() && !buffering {
-                        let shown = thinking_redactor.push(&self.context.secrets, &delta.thinking);
-                        if !shown.is_empty() {
-                            emit(TurnEvent::Thinking(&shown));
-                        }
-                    }
-                    if !delta.text.is_empty() {
-                        if buffering {
-                            buffered.push_str(&delta.text);
-                        } else {
-                            let shown = redactor.push(&self.context.secrets, &delta.text);
-                            if !shown.is_empty() {
-                                emit(TurnEvent::Text(&shown));
-                            }
-                        }
-                    }
-                    if delta.done && delta.completion.is_some() {
-                        completion = delta.completion;
-                    }
-                }
-                drop(stream);
-                let held = thinking_redactor.finish(&self.context.secrets);
-                if !held.is_empty() {
-                    emit(TurnEvent::Thinking(&held));
-                }
-                let held = redactor.finish(&self.context.secrets);
-                if !held.is_empty() {
-                    emit(TurnEvent::Text(&held));
-                }
-                span.set(model_call_attributes(completion.as_ref()));
-                self.tracer.end(span);
+                (step, calls, HashMap::new(), budget)
+            } else {
+                // Never start another model call once cancelled: that is the expensive,
+                // long-latency step the user is trying to escape.
                 if self.cancel.is_cancelled() {
-                    // Whatever was held back still belongs to the user: redacted, then shown.
-                    let partial = self
-                        .guardrails
-                        .inspect_egress(&self.context.secrets.redact(&buffered))
-                        .1;
-                    if !partial.is_empty() {
-                        emit(TurnEvent::Text(&partial));
-                    }
                     self.cancelled(state, breaker.steps(), &mut emit);
                     return Ok(output);
                 }
-                completion.ok_or_else(|| HarnessError::NoFinalCompletion {
-                    provider: provider.name().to_owned(),
-                    model: provider.model().to_owned(),
-                })?
-            };
-
-            breaker.record_step(&completion.usage);
-            if self.limits.context_sizing {
-                self.calibration.observe(
-                    provider.model(),
-                    estimated,
-                    completion.usage.input_tokens,
-                );
-            }
-            summary.steps = u64::from(breaker.steps() - base_steps);
-            summary.add_usage(&completion.usage);
-            // Beyond Python: what this call used, and the session so far, for a
-            // surface that shows it as it goes (an editor's `usage_update`).
-            emit(TurnEvent::Usage {
-                step: &completion.usage,
-                session: &(state.usage + completion.usage),
-            });
-            let names: Vec<&str> = completion
-                .tool_calls
-                .iter()
-                .map(|call| call.name.as_str())
-                .collect();
-            self.recorder.event(
-                &sid,
-                "model_call",
-                vec![
-                    ("step", json!(breaker.steps())),
-                    ("model", json!(provider.model())),
-                    ("input_tokens", json!(completion.usage.input_tokens)),
-                    ("output_tokens", json!(completion.usage.output_tokens)),
-                    ("cost_usd", json!(completion.usage.cost_usd)),
-                    ("stop_reason", json!(completion.stop_reason)),
-                    ("tool_calls", json!(names)),
-                ],
-            );
-
-            if completion.stop_reason.as_deref() == Some(REASONING_LOOP) {
-                emit(TurnEvent::Notice(REASONING_LOOP_NOTICE));
-                reasoning_loops += 1;
-                if reasoning_loops == 2 && provider.name() == "ollama" {
-                    emit(TurnEvent::Notice(&ollama_loop_hint(provider.model())));
-                }
-            }
-            // Beyond Python: the provider ended the reply itself (Gemini's SAFETY,
-            // RECITATION, ...; an OpenAI-compatible content filter; a model's
-            // refusal). Said once, and not asked about again.
-            let stopped = completion
-                .stop_reason
-                .as_deref()
-                .and_then(|reason| reason.strip_prefix(crate::provider::STOPPED_PREFIX))
-                .map(str::to_owned);
-            if let Some(reason) = &stopped {
-                emit(TurnEvent::Notice(&format!(
-                    "\n[{} stopped the reply: {reason}]\n",
-                    provider.name()
-                )));
-            }
-
-            // Beyond Python: a reply that ends cleanly with nothing to say (a thinking
-            // model can put its whole answer in its reasoning) is asked about once.
-            // The empty step stays out of the history. If the second reply is empty
-            // too, the reasoning stands in for the answer. A reply cut off at the cap
-            // is the continuation path's, and a model out of steps is not asked again.
-            let mut from_thinking = false;
-            if completion.tool_calls.is_empty()
-                && completion.stop_reason.as_deref() != Some("max_tokens")
-                && stopped.is_none()
-                && completion.text.trim().is_empty()
-                && continuation_start.is_none()
-            {
-                if !completion.thinking.trim().is_empty() {
-                    unanswered_thinking = std::mem::take(&mut completion.thinking);
-                }
-                if !nudged && !breaker.out_of_steps() {
-                    nudged = true;
-                    ask_again = true;
-                    self.recorder.event(
-                        &sid,
-                        "empty_answer",
-                        vec![
-                            ("step", json!(breaker.steps())),
-                            ("model", json!(provider.model())),
-                            ("thinking_chars", json!(unanswered_thinking.chars().count())),
-                        ],
-                    );
-                    record_step(
-                        state,
-                        Step {
-                            index: state.steps.len() as u64 + 1,
-                            phase: AgentPhase::Execute,
-                            thought: String::new(),
-                            tool_calls: Vec::new(),
-                            results: Vec::new(),
-                            usage: completion.usage,
-                        },
-                    );
-                    self.checkpoint(state, breaker);
-                    emit(TurnEvent::Notice(EMPTY_ANSWER_NOTICE));
-                    continue;
-                }
-                if unanswered_thinking.trim().is_empty() {
-                    emit(TurnEvent::Notice(NO_ANSWER_NOTICE));
-                    // Beyond Python: LM Studio has been seen to answer a request that
-                    // overflows the loaded context with nothing at all.
-                    if provider.name() == crate::provider::ServerKind::LmStudio.name() {
-                        emit(TurnEvent::Notice(&format!(
-                            "{}\n",
-                            crate::provider::hints::LMSTUDIO_EMPTY_ANSWER
-                        )));
+                // Beyond Python: the interface may offer to raise a spent budget.
+                if breaker.out_of_steps() {
+                    match self.raise_limit(LimitKind::Steps, None, &sid, breaker.max_steps(), false)
+                    {
+                        Some(raised) => breaker.set_max_steps(raised),
+                        // Ctrl+C at the offer stops it and cancels the turn.
+                        None if self.cancel.is_cancelled() => {
+                            self.cancelled(state, breaker.steps(), &mut emit);
+                            return Ok(output);
+                        }
+                        None => {}
                     }
-                } else {
-                    completion.text = std::mem::take(&mut unanswered_thinking);
-                    from_thinking = true;
-                    emit(TurnEvent::Notice(THINKING_ANSWER_NOTICE));
                 }
-            }
+                breaker.before_step()?;
 
-            // Egress guardrail on the model's text. In redact mode the redacted copy
-            // is what everything downstream sees: the output, the history, and the step.
-            let answer = self.context.secrets.redact(&completion.text);
-            let (egress, redacted) = self.guardrails.inspect_egress(&answer);
-            let text = if buffering {
-                if !redacted.is_empty() {
-                    emit(TurnEvent::Text(&redacted));
-                }
-                redacted
-            } else {
-                // Reasoning standing in for the answer was never streamed as text.
-                if from_thinking {
-                    emit(TurnEvent::Text(&answer));
-                }
-                answer
-            };
-            if egress.flagged() {
-                self.recorder.event(
-                    &sid,
-                    "guardrail",
-                    vec![
-                        ("stage", json!("egress")),
-                        ("findings", json!(egress.summary())),
-                    ],
-                );
-                emit(TurnEvent::Notice(&format!(
-                    "\n[guardrail] output flagged: {}\n",
-                    egress.summary()
-                )));
-            }
-            let mut tool_calls = completion.tool_calls;
-            // Before anything keeps or sees the calls, so all see the repair.
-            let repairs = self.repair_broken_calls(&mut tool_calls, &sid);
-            self.scan_tool_arguments(&tool_calls, &sid);
-            let cut_off = completion.stop_reason.as_deref() == Some("max_tokens");
-            // Beyond Python: a reply that reached the cap before writing anything (a
-            // thinking model can spend all of it reasoning) has nothing to continue
-            // from. The interface may offer a larger cap and ask again; the empty
-            // reply is kept out of the history.
-            if cut_off
-                && tool_calls.is_empty()
-                && text.trim().is_empty()
-                && continuation_start.is_none()
-            {
-                let cap = self.output_cap();
-                if self
-                    .raise_limit(LimitKind::Output, None, &sid, cap, false)
-                    .is_some()
+                // Compact before the request is built, so the model call sees the
+                // compacted history. Once per step, never nested.
+                window.continuation = continuation_start;
+                if let Some(compaction) = self
+                    .compact_if_needed(state, summary, breaker, &mut window)
+                    .await
                 {
-                    record_step(
-                        state,
-                        Step {
-                            index: state.steps.len() as u64 + 1,
-                            phase: AgentPhase::Execute,
-                            thought: String::new(),
-                            tool_calls: Vec::new(),
-                            results: Vec::new(),
-                            usage: completion.usage,
-                        },
-                    );
-                    self.checkpoint(state, breaker);
-                    continue;
+                    continuation_start = window.continuation;
+                    // A failed summary says what fitting drops; a written one starts
+                    // the count again.
+                    window.trim_announced = compaction.summary.is_none();
+                    // Said out loud: a conversation that quietly lost its oldest turns
+                    // looks, from the user's seat, like a model that forgot.
+                    emit(TurnEvent::Compacted {
+                        notice: &compaction.notice,
+                        summary: compaction.summary.as_deref(),
+                    });
                 }
-            }
-            let mut step = Step {
-                index: state.steps.len() as u64 + 1,
-                phase: AgentPhase::Execute,
-                thought: text.clone(),
-                tool_calls: tool_calls.clone(),
-                results: Vec::new(),
-                usage: completion.usage,
-            };
-            state.messages.push(Message {
-                tool_calls: tool_calls.clone(),
-                ..message(Role::Assistant, &text)
-            });
 
-            if tool_calls.is_empty() {
-                if cut_off && summary.continuations < MAX_CONTINUATIONS {
-                    summary.continuations += 1;
-                    continuation_start.get_or_insert(state.messages.len() - 1);
-                    continuation_parts.push(text);
-                    state.messages.push(message(Role::User, CONTINUE_PROMPT));
-                    record_step(state, step);
-                    self.checkpoint(state, breaker);
-                    self.recorder.event(
-                        &sid,
-                        "continuation",
+                // The request's estimated size, for calibration, and the budget the
+                // step's results are capped against.
+                let estimated;
+                let step_budget;
+                let mut completion = {
+                    let system = self.system_message();
+                    // Under `run --agent`, only what the specialty may call is offered.
+                    let tools = self.request_tools();
+                    let budget = self.context_budget(&system, &tools);
+                    step_budget = budget;
+                    // Beyond Python: older results go as stubs once the window fills.
+                    let sent =
+                        request_goal(&state.messages, window.goal, continued_note.as_deref());
+                    let aged = self.request_view(&sent, budget);
+                    self.announce_age(&sid, aged.aged, budget, &mut window);
+                    let fitted = fit_pinned(&aged.messages, budget, Some(window.goal));
+                    self.announce_trim(&sid, &fitted, budget, &mut window, &mut emit);
+                    let mut request_messages = Vec::with_capacity(fitted.messages.len() + 1);
+                    request_messages.push(system);
+                    request_messages.extend(fitted.messages);
+                    if std::mem::take(&mut ask_again) {
+                        request_messages.push(message(Role::User, ANSWER_PROMPT));
+                    }
+                    estimated = count_tokens(&request_messages) + count_spec_tokens(&tools);
+                    let request = CompletionRequest {
+                        model: provider.model().to_owned(),
+                        messages: request_messages,
+                        tools,
+                        // Beyond Python: `run --agent`'s specialty, else the section's.
+                        temperature: request_temperature(
+                            provider.as_ref(),
+                            self.subagents.main().and_then(|main| main.2),
+                        ),
+                        max_tokens: Some(self.output_cap()),
+                        stream: true,
+                    };
+                    // GenAI semantic conventions where a name exists, `agent86.*` otherwise.
+                    let mut span = self.tracer.start(
+                        "model_call",
                         vec![
-                            ("index", json!(summary.continuations)),
-                            ("step", json!(breaker.steps())),
-                            ("model", json!(provider.model())),
-                            (
-                                "chars",
-                                json!(continuation_parts
-                                    .last()
-                                    .map_or(0, |part| part.chars().count())),
-                            ),
+                            ("gen_ai.system", json!(provider.name())),
+                            ("gen_ai.request.model", json!(provider.model())),
+                            ("agent86.step", json!(breaker.steps() + 1)),
                         ],
                     );
-                    emit(TurnEvent::Notice(&continuation_notice(
-                        summary.continuations,
-                    )));
-                    continue;
+                    let mut stream = provider.stream(request);
+                    let mut completion = None;
+                    let mut buffered = String::new();
+                    // The model never saw a secret's value, but should it produce one
+                    // anyway, it is not shown.
+                    let mut redactor = StreamRedactor::default();
+                    let mut thinking_redactor = StreamRedactor::default();
+                    loop {
+                        // A long or stalled response stops mid-flight, not after it ends.
+                        // Dropping the stream drops the HTTP response.
+                        let next = tokio::select! {
+                            biased;
+                            () = self.cancel.cancelled() => None,
+                            delta = stream.next() => Some(delta),
+                        };
+                        let Some(Some(delta)) = next else { break };
+                        let delta = match delta {
+                            Ok(delta) => delta,
+                            Err(error) => {
+                                span.set(model_call_attributes(None));
+                                span.fail("ProviderError", &error.to_string());
+                                self.tracer.end(span);
+                                return Err(error.into());
+                            }
+                        };
+                        // Reasoning is shown only as it streams. Redact mode holds text
+                        // back until the guardrail has seen it, so it shows none.
+                        if !delta.thinking.is_empty() && !buffering {
+                            let shown =
+                                thinking_redactor.push(&self.context.secrets, &delta.thinking);
+                            if !shown.is_empty() {
+                                emit(TurnEvent::Thinking(&shown));
+                            }
+                        }
+                        if !delta.text.is_empty() {
+                            if buffering {
+                                buffered.push_str(&delta.text);
+                            } else {
+                                let shown = redactor.push(&self.context.secrets, &delta.text);
+                                if !shown.is_empty() {
+                                    emit(TurnEvent::Text(&shown));
+                                }
+                            }
+                        }
+                        if delta.done && delta.completion.is_some() {
+                            completion = delta.completion;
+                        }
+                    }
+                    drop(stream);
+                    let held = thinking_redactor.finish(&self.context.secrets);
+                    if !held.is_empty() {
+                        emit(TurnEvent::Thinking(&held));
+                    }
+                    let held = redactor.finish(&self.context.secrets);
+                    if !held.is_empty() {
+                        emit(TurnEvent::Text(&held));
+                    }
+                    span.set(model_call_attributes(completion.as_ref()));
+                    self.tracer.end(span);
+                    if self.cancel.is_cancelled() {
+                        // Whatever was held back still belongs to the user: redacted, then shown.
+                        let partial = self
+                            .guardrails
+                            .inspect_egress(&self.context.secrets.redact(&buffered))
+                            .1;
+                        if !partial.is_empty() {
+                            emit(TurnEvent::Text(&partial));
+                        }
+                        self.cancelled(state, breaker.steps(), &mut emit);
+                        return Ok(output);
+                    }
+                    completion.ok_or_else(|| HarnessError::NoFinalCompletion {
+                        provider: provider.name().to_owned(),
+                        model: provider.model().to_owned(),
+                    })?
+                };
+
+                breaker.record_step(&completion.usage);
+                if self.limits.context_sizing {
+                    self.calibration.observe(
+                        provider.model(),
+                        estimated,
+                        completion.usage.input_tokens,
+                    );
                 }
-                if let Some(start) = continuation_start.take() {
-                    // Collapse [partial, "continue", partial, ...] into one answer.
-                    continuation_parts.push(text);
-                    let joined = std::mem::take(&mut continuation_parts).concat();
-                    state.messages.truncate(start);
-                    state.messages.push(message(Role::Assistant, &joined));
-                    step.thought = joined;
-                }
-                // Beyond Python: with `[verify] command` set, a turn that changed the
-                // workspace ends only once the check passes or its attempts run out.
-                let steps_left = !breaker.out_of_steps();
-                if let crate::verify::Gate::SendBack(feedback) =
-                    self.verify_answer(&mut verify_run, steps_left, &sid, &mut emit)
-                {
-                    record_step(state, step);
-                    state.messages.push(message(Role::User, &feedback));
-                    self.checkpoint(state, breaker);
-                    continue;
-                }
-                let outcome = step.thought.clone();
-                record_step(state, step);
-                state.phase = AgentPhase::Done;
+                summary.steps = u64::from(breaker.steps() - base_steps);
+                summary.add_usage(&completion.usage);
+                // Beyond Python: what this call used, and the session so far, for a
+                // surface that shows it as it goes (an editor's `usage_update`).
+                emit(TurnEvent::Usage {
+                    step: &completion.usage,
+                    session: &(state.usage + completion.usage),
+                });
+                let names: Vec<&str> = completion
+                    .tool_calls
+                    .iter()
+                    .map(|call| call.name.as_str())
+                    .collect();
                 self.recorder.event(
                     &sid,
-                    "turn_end",
+                    "model_call",
                     vec![
-                        ("status", json!("done")),
-                        ("steps", json!(breaker.steps())),
-                        ("continuations", json!(summary.continuations)),
+                        ("step", json!(breaker.steps())),
+                        ("model", json!(provider.model())),
+                        ("input_tokens", json!(completion.usage.input_tokens)),
+                        ("output_tokens", json!(completion.usage.output_tokens)),
+                        ("cost_usd", json!(completion.usage.cost_usd)),
+                        ("stop_reason", json!(completion.stop_reason)),
+                        ("tool_calls", json!(names)),
                     ],
                 );
-                if let Some(memory) = &self.memory {
-                    // A failed write loses one episode, never the turn.
-                    let _ = memory.add_episode(&sid, goal, &outcome, &Default::default());
-                }
-                return Ok(output);
-            }
 
-            // A step that wants tools ends any continuation in progress.
-            continuation_start = None;
-            continuation_parts.clear();
+                if completion.stop_reason.as_deref() == Some(REASONING_LOOP) {
+                    emit(TurnEvent::Notice(REASONING_LOOP_NOTICE));
+                    reasoning_loops += 1;
+                    if reasoning_loops == 2 && provider.name() == "ollama" {
+                        emit(TurnEvent::Notice(&ollama_loop_hint(provider.model())));
+                    }
+                }
+                // Beyond Python: the provider ended the reply itself (Gemini's SAFETY,
+                // RECITATION, ...; an OpenAI-compatible content filter; a model's
+                // refusal). Said once, and not asked about again.
+                let stopped = completion
+                    .stop_reason
+                    .as_deref()
+                    .and_then(|reason| reason.strip_prefix(crate::provider::STOPPED_PREFIX))
+                    .map(str::to_owned);
+                if let Some(reason) = &stopped {
+                    emit(TurnEvent::Notice(&format!(
+                        "\n[{} stopped the reply: {reason}]\n",
+                        provider.name()
+                    )));
+                }
+
+                // Beyond Python: a reply that ends cleanly with nothing to say (a thinking
+                // model can put its whole answer in its reasoning) is asked about once.
+                // The empty step stays out of the history. If the second reply is empty
+                // too, the reasoning stands in for the answer. A reply cut off at the cap
+                // is the continuation path's, and a model out of steps is not asked again.
+                let mut from_thinking = false;
+                if completion.tool_calls.is_empty()
+                    && completion.stop_reason.as_deref() != Some("max_tokens")
+                    && stopped.is_none()
+                    && completion.text.trim().is_empty()
+                    && continuation_start.is_none()
+                {
+                    if !completion.thinking.trim().is_empty() {
+                        unanswered_thinking = std::mem::take(&mut completion.thinking);
+                    }
+                    if !nudged && !breaker.out_of_steps() {
+                        nudged = true;
+                        ask_again = true;
+                        self.recorder.event(
+                            &sid,
+                            "empty_answer",
+                            vec![
+                                ("step", json!(breaker.steps())),
+                                ("model", json!(provider.model())),
+                                ("thinking_chars", json!(unanswered_thinking.chars().count())),
+                            ],
+                        );
+                        record_step(
+                            state,
+                            Step {
+                                index: state.steps.len() as u64 + 1,
+                                phase: AgentPhase::Execute,
+                                thought: String::new(),
+                                tool_calls: Vec::new(),
+                                results: Vec::new(),
+                                usage: completion.usage,
+                            },
+                        );
+                        self.checkpoint(state, breaker);
+                        emit(TurnEvent::Notice(EMPTY_ANSWER_NOTICE));
+                        continue;
+                    }
+                    if unanswered_thinking.trim().is_empty() {
+                        emit(TurnEvent::Notice(NO_ANSWER_NOTICE));
+                        // Beyond Python: LM Studio has been seen to answer a request that
+                        // overflows the loaded context with nothing at all.
+                        if provider.name() == crate::provider::ServerKind::LmStudio.name() {
+                            emit(TurnEvent::Notice(&format!(
+                                "{}\n",
+                                crate::provider::hints::LMSTUDIO_EMPTY_ANSWER
+                            )));
+                        }
+                    } else {
+                        completion.text = std::mem::take(&mut unanswered_thinking);
+                        from_thinking = true;
+                        emit(TurnEvent::Notice(THINKING_ANSWER_NOTICE));
+                    }
+                }
+
+                // Egress guardrail on the model's text. In redact mode the redacted copy
+                // is what everything downstream sees: the output, the history, and the step.
+                let answer = self.context.secrets.redact(&completion.text);
+                let (egress, redacted) = self.guardrails.inspect_egress(&answer);
+                let text = if buffering {
+                    if !redacted.is_empty() {
+                        emit(TurnEvent::Text(&redacted));
+                    }
+                    redacted
+                } else {
+                    // Reasoning standing in for the answer was never streamed as text.
+                    if from_thinking {
+                        emit(TurnEvent::Text(&answer));
+                    }
+                    answer
+                };
+                if egress.flagged() {
+                    self.recorder.event(
+                        &sid,
+                        "guardrail",
+                        vec![
+                            ("stage", json!("egress")),
+                            ("findings", json!(egress.summary())),
+                        ],
+                    );
+                    emit(TurnEvent::Notice(&format!(
+                        "\n[guardrail] output flagged: {}\n",
+                        egress.summary()
+                    )));
+                }
+                let mut tool_calls = completion.tool_calls;
+                // Before anything keeps or sees the calls, so all see the repair.
+                let repairs = self.repair_broken_calls(&mut tool_calls, &sid);
+                self.scan_tool_arguments(&tool_calls, &sid);
+                let cut_off = completion.stop_reason.as_deref() == Some("max_tokens");
+                // Beyond Python: a reply that reached the cap before writing anything (a
+                // thinking model can spend all of it reasoning) has nothing to continue
+                // from. The interface may offer a larger cap and ask again; the empty
+                // reply is kept out of the history.
+                if cut_off
+                    && tool_calls.is_empty()
+                    && text.trim().is_empty()
+                    && continuation_start.is_none()
+                {
+                    let cap = self.output_cap();
+                    if self
+                        .raise_limit(LimitKind::Output, None, &sid, cap, false)
+                        .is_some()
+                    {
+                        record_step(
+                            state,
+                            Step {
+                                index: state.steps.len() as u64 + 1,
+                                phase: AgentPhase::Execute,
+                                thought: String::new(),
+                                tool_calls: Vec::new(),
+                                results: Vec::new(),
+                                usage: completion.usage,
+                            },
+                        );
+                        self.checkpoint(state, breaker);
+                        continue;
+                    }
+                }
+                let mut step = Step {
+                    index: state.steps.len() as u64 + 1,
+                    phase: AgentPhase::Execute,
+                    thought: text.clone(),
+                    tool_calls: tool_calls.clone(),
+                    results: Vec::new(),
+                    usage: completion.usage,
+                };
+                state.messages.push(Message {
+                    tool_calls: tool_calls.clone(),
+                    ..message(Role::Assistant, &text)
+                });
+
+                if tool_calls.is_empty() {
+                    if cut_off && summary.continuations < MAX_CONTINUATIONS {
+                        summary.continuations += 1;
+                        continuation_start.get_or_insert(state.messages.len() - 1);
+                        continuation_parts.push(text);
+                        state.messages.push(message(Role::User, CONTINUE_PROMPT));
+                        record_step(state, step);
+                        self.checkpoint(state, breaker);
+                        self.recorder.event(
+                            &sid,
+                            "continuation",
+                            vec![
+                                ("index", json!(summary.continuations)),
+                                ("step", json!(breaker.steps())),
+                                ("model", json!(provider.model())),
+                                (
+                                    "chars",
+                                    json!(continuation_parts
+                                        .last()
+                                        .map_or(0, |part| part.chars().count())),
+                                ),
+                            ],
+                        );
+                        emit(TurnEvent::Notice(&continuation_notice(
+                            summary.continuations,
+                        )));
+                        continue;
+                    }
+                    if let Some(start) = continuation_start.take() {
+                        // Collapse [partial, "continue", partial, ...] into one answer.
+                        continuation_parts.push(text);
+                        let joined = std::mem::take(&mut continuation_parts).concat();
+                        state.messages.truncate(start);
+                        state.messages.push(message(Role::Assistant, &joined));
+                        step.thought = joined;
+                    }
+                    // Beyond Python: with `[verify] command` set, a turn that changed the
+                    // workspace ends only once the check passes or its attempts run out.
+                    let steps_left = !breaker.out_of_steps();
+                    if let crate::verify::Gate::SendBack(feedback) =
+                        self.verify_answer(&mut verify_run, steps_left, &sid, &mut emit)
+                    {
+                        record_step(state, step);
+                        state.messages.push(message(Role::User, &feedback));
+                        self.checkpoint(state, breaker);
+                        continue;
+                    }
+                    let outcome = step.thought.clone();
+                    record_step(state, step);
+                    state.phase = AgentPhase::Done;
+                    self.recorder.event(
+                        &sid,
+                        "turn_end",
+                        vec![
+                            ("status", json!("done")),
+                            ("steps", json!(breaker.steps())),
+                            ("continuations", json!(summary.continuations)),
+                        ],
+                    );
+                    if let Some(memory) = &self.memory {
+                        // A failed write loses one episode, never the turn.
+                        let _ = memory.add_episode(&sid, goal, &outcome, &Default::default());
+                    }
+                    return Ok(output);
+                }
+
+                // A step that wants tools ends any continuation in progress.
+                continuation_start = None;
+                continuation_parts.clear();
+                (step, tool_calls, repairs, step_budget)
+            };
+
+            // Beyond Python: in a scheduled job's run, every call of the step is
+            // decided before any runs, and one that would be asked about parks the
+            // turn with the whole step unanswered (`docs/scheduling.md` decision 8).
+            let decided = if self.gate.parking() && !self.cancel.is_cancelled() {
+                match self.decide_all(&tool_calls, &sid) {
+                    Ok(decided) => Some(decided),
+                    Err(parked) => {
+                        let (call, preview) = *parked;
+                        self.park(state, step, &call, &preview, breaker, &mut emit);
+                        return Ok(output);
+                    }
+                }
+            } else {
+                None
+            };
 
             // Before the batch, never mid-execution. Python leaves these calls
             // unanswered, which providers reject on the next request; each is
@@ -1771,7 +1827,9 @@ impl Harness {
                 );
                 emit(TurnEvent::ToolCall { call, text: &text });
             }
-            let results = self.execute_batch(&tool_calls, &sid, breaker.cost()).await;
+            let results = self
+                .execute_batch(&tool_calls, &sid, breaker.cost(), decided)
+                .await;
             // Beyond Python: what a sub-agent had to tell the user (a specialty's
             // model that could not be built), as notices, so `run`'s stdout keeps
             // only the answer.
@@ -1912,7 +1970,9 @@ impl Harness {
 
     /// Save the session at a step boundary (beyond Python; checkpointing tier 1,
     /// `docs/checkpointing.md`), so a process that dies mid-turn keeps the steps it
-    /// finished. Only called once every tool call in the history has its answer.
+    /// finished. Only called once every tool call in the history has its answer,
+    /// except for a parked step (beyond Python), whose unanswered calls
+    /// `OpenTurn::parked` accounts for.
     /// The phase reads `execute` until the turn ends, when every exit sets `done`
     /// or `error`, so a saved state that still says `execute` is a turn cut off.
     /// A failed write loses one checkpoint, never the turn.
@@ -2047,6 +2107,7 @@ impl Harness {
         calls: &[ToolCall],
         sid: &str,
         spent: f64,
+        decided: Option<Vec<(Option<ToolResult>, bool)>>,
     ) -> Vec<(ToolResult, Usage)> {
         let eligible = calls
             .iter()
@@ -2057,23 +2118,36 @@ impl Harness {
             .map(|call| self.is_specialty_delegation(call))
             .collect();
         let any_specialty = specialty.contains(&true);
-        if !self.limits.parallel_tools || (eligible < 2 && !any_specialty) {
-            // Strictly sequential: each call is resolved and run before the next.
+        let sequential = !self.limits.parallel_tools || (eligible < 2 && !any_specialty);
+        if sequential {
+            // Strictly sequential: each call is resolved (unless it already was)
+            // and run before the next.
             let mut results = Vec::with_capacity(calls.len());
+            let mut decided = decided.map(Vec::into_iter);
             for call in calls {
-                results.push(if self.cancel.is_cancelled() {
-                    (not_executed(call, "cancelled"), Usage::default())
-                } else {
-                    self.execute_tool(call, sid).await
+                let early = decided.as_mut().and_then(Iterator::next);
+                results.push(match early {
+                    Some((Some(result), _)) => (result, Usage::default()),
+                    _ if self.cancel.is_cancelled() => {
+                        (not_executed(call, "cancelled"), Usage::default())
+                    }
+                    Some((None, _)) => self.dispatch_call(call, sid).await,
+                    None => self.execute_tool(call, sid).await,
                 });
             }
             return results;
         }
 
+        let decided = match decided {
+            Some(decided) => decided,
+            None => calls
+                .iter()
+                .map(|call| self.resolve_call(call, sid))
+                .collect(),
+        };
         let mut settled: Vec<Option<(ToolResult, Usage)>> = Vec::with_capacity(calls.len());
         let mut may_parallel = Vec::with_capacity(calls.len());
-        for call in calls {
-            let (result, parallel) = self.resolve_call(call, sid);
+        for (result, parallel) in decided {
             settled.push(result.map(|result| (result, Usage::default())));
             may_parallel.push(parallel);
         }
@@ -2170,27 +2244,110 @@ impl Harness {
     /// too, with Python's fields, so the trace says why a step's calls never ran
     /// (Python records only the calls it dispatches).
     pub(crate) fn resolve_call(&self, call: &ToolCall, sid: &str) -> (Option<ToolResult>, bool) {
-        let settled = |result: ToolResult| {
-            self.record_tool_call(call, &result, sid);
-            (Some(result), false)
+        let result = match self.decide_call(call) {
+            Resolution::Run { parallel } => return (None, parallel),
+            Resolution::Settled(result) => result,
+            // Only a step decided by `decide_all` parks; anywhere else it is
+            // a refusal.
+            Resolution::Park(_) => not_executed(call, crate::approval::PARKED),
         };
+        self.record_tool_call(call, &result, sid);
+        (Some(result), false)
+    }
+
+    /// Decide one call, recording nothing: answered here, to run, or parked.
+    fn decide_call(&self, call: &ToolCall) -> Resolution {
         if let Some(raw) = call.invalid_arguments() {
-            return settled(invalid_arguments_result(call, raw));
+            return Resolution::Settled(invalid_arguments_result(call, raw));
         }
         let Some(tool) = self.registry.get(&call.name) else {
             // The registry's own "Unknown tool" answer.
-            return settled(self.registry.dispatch(call, &self.context));
+            return Resolution::Settled(self.registry.dispatch(call, &self.context));
         };
         // Under `run --agent`, a call outside the specialty's tools gets the
         // registry's refusal, which says so, before the gate is consulted.
         if !self.context.scope_allows(&call.name) {
-            return settled(self.registry.dispatch(call, &self.context));
+            return Resolution::Settled(self.registry.dispatch(call, &self.context));
         }
         let decision = self.gate.decide(tool.as_ref(), call, &self.context);
-        if !decision.approved {
-            return settled(not_executed(call, decision.reason));
+        if decision.parked() {
+            if let Some((_, preview)) = self.gate.take_parked() {
+                return Resolution::Park(preview);
+            }
         }
-        (None, !tool.side_effecting() && tool.parallel_safe())
+        if !decision.approved {
+            return Resolution::Settled(not_executed(call, decision.reason));
+        }
+        Resolution::Run {
+            parallel: !tool.side_effecting() && tool.parallel_safe(),
+        }
+    }
+
+    /// Decide every call of a step before any runs (beyond Python; a scheduled
+    /// job's run): the decisions, or the first call that parked, with nothing
+    /// recorded for any of them.
+    #[allow(clippy::type_complexity)]
+    fn decide_all(
+        &self,
+        calls: &[ToolCall],
+        sid: &str,
+    ) -> Result<Vec<(Option<ToolResult>, bool)>, Box<(ToolCall, crate::approval::ApprovalPreview)>>
+    {
+        let mut decided = Vec::with_capacity(calls.len());
+        for call in calls {
+            decided.push(match self.decide_call(call) {
+                Resolution::Park(preview) => return Err(Box::new((call.clone(), preview))),
+                Resolution::Settled(result) => (Some(result), false),
+                Resolution::Run { parallel } => (None, parallel),
+            });
+        }
+        for (call, (result, _)) in calls.iter().zip(&decided) {
+            if let Some(result) = result {
+                self.record_tool_call(call, result, sid);
+            }
+        }
+        Ok(decided)
+    }
+
+    /// End the turn at a step that parked (beyond Python; `docs/scheduling.md`
+    /// decision 8): the step is kept with none of its calls answered, the
+    /// question goes on the open turn, and the session is saved.
+    fn park(
+        &self,
+        state: &mut AgentState,
+        step: Step,
+        call: &ToolCall,
+        preview: &crate::approval::ApprovalPreview,
+        breaker: &CircuitBreaker,
+        emit: &mut impl FnMut(TurnEvent<'_>),
+    ) {
+        let question = self
+            .context
+            .secrets
+            .redact(&crate::approval::question_text(&call.name, preview));
+        record_step(state, step);
+        if let Some(open) = state.open_turn.as_mut() {
+            open.parked = Some(ParkedCall {
+                call_id: call.id.clone(),
+                tool: call.name.clone(),
+                question,
+                at: jiff::Timestamp::now(),
+            });
+        }
+        self.checkpoint(state, breaker);
+        self.recorder.event(
+            &state.session_id,
+            "turn_end",
+            vec![
+                ("status", json!("parked")),
+                ("tool", json!(call.name)),
+                ("steps", json!(breaker.steps())),
+            ],
+        );
+        emit(TurnEvent::Notice(&format!(
+            "\n[parked: {} waits for the user's approval]\n",
+            call.name
+        )));
     }
 
     async fn dispatch_unless_cancelled(&self, call: &ToolCall, sid: &str) -> (ToolResult, Usage) {
@@ -2449,7 +2606,91 @@ fn request_goal<'m>(
 /// the batch was recorded (Python's loop and agent86's before 1.3.0 both did), and
 /// a provider rejects a history with a call unanswered.
 fn answer_unrecorded(messages: &mut Vec<Message>, from: usize) -> usize {
-    let mut answered = 0;
+    answer_missing(messages, from, |call| ToolResult {
+        error: Some(UNRECORDED_RESULT.to_owned()),
+        ..not_executed(call, "")
+    })
+    .len()
+}
+
+/// Answer a parked turn's unanswered step with `reason` (beyond Python;
+/// `docs/scheduling.md` decision 8), as a declined call is answered, so the
+/// history is valid again and the turn, no longer parked, stays continuable as
+/// a declined one. `false` when the session's turn is not parked.
+pub fn decline_parked(state: &mut AgentState, reason: &str) -> bool {
+    let Some(open) = state.open_turn.as_mut() else {
+        return false;
+    };
+    if open.parked.take().is_none() {
+        return false;
+    }
+    let results = answer_missing(&mut state.messages, open.goal, |call| {
+        not_executed(call, reason)
+    });
+    open.messages = state.messages.len();
+    if let Some(step) = state
+        .steps
+        .last_mut()
+        .filter(|step| step.results.is_empty() && !step.tool_calls.is_empty())
+    {
+        step.results = results;
+    }
+    true
+}
+
+/// The parked step, taken back off the session to run again: its calls, and the
+/// step as it was kept, whose usage is already in the session's (so it is not
+/// counted again when the step is recorded).
+fn parked_step(state: &mut AgentState) -> Option<(Step, Vec<ToolCall>)> {
+    let last = state.messages.last()?;
+    if last.role != Role::Assistant || last.tool_calls.is_empty() {
+        return None;
+    }
+    let calls = last.tool_calls.clone();
+    let kept = state.steps.last().is_some_and(|step| {
+        step.results.is_empty()
+            && step
+                .tool_calls
+                .iter()
+                .map(|c| &c.id)
+                .eq(calls.iter().map(|c| &c.id))
+    });
+    let step = match kept.then(|| state.steps.pop()).flatten() {
+        Some(step) => Step {
+            usage: Usage::default(),
+            ..step
+        },
+        None => Step {
+            index: state.steps.len() as u64 + 1,
+            phase: AgentPhase::Execute,
+            thought: last.content.clone(),
+            tool_calls: calls.clone(),
+            results: Vec::new(),
+            usage: Usage::default(),
+        },
+    };
+    Some((step, calls))
+}
+
+/// How one call was decided, before anything runs.
+enum Resolution {
+    /// Answered without running: refused, declined, or invalid.
+    Settled(ToolResult),
+    /// To run; `parallel` when it may run beside the step's other reads.
+    Run { parallel: bool },
+    /// Parked for the user's approval, with the question.
+    Park(crate::approval::ApprovalPreview),
+}
+
+/// Answer, with `answer(call)`, every tool call from `from` on that has no
+/// result in the history, right after its batch's results, and return the
+/// answers in order.
+fn answer_missing(
+    messages: &mut Vec<Message>,
+    from: usize,
+    answer: impl Fn(&ToolCall) -> ToolResult,
+) -> Vec<ToolResult> {
+    let mut answered = Vec::new();
     let mut index = from;
     while index < messages.len() {
         if messages[index].role != Role::Assistant || messages[index].tool_calls.is_empty() {
@@ -2464,10 +2705,7 @@ fn answer_unrecorded(messages: &mut Vec<Message>, from: usize) -> usize {
             end += 1;
         }
         for call in pending {
-            let result = ToolResult {
-                error: Some(UNRECORDED_RESULT.to_owned()),
-                ..not_executed(&call, "")
-            };
+            let result = answer(&call);
             messages.insert(
                 end,
                 Message {
@@ -2477,7 +2715,7 @@ fn answer_unrecorded(messages: &mut Vec<Message>, from: usize) -> usize {
                 },
             );
             end += 1;
-            answered += 1;
+            answered.push(result);
         }
         index = end;
     }

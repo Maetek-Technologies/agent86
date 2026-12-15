@@ -783,7 +783,7 @@ has four items that touch this design:
    The project's state is recorded as none, trusted, or restricted, the
    latter two with the file's SHA-256, so any edit to a file that needs
    trust fails the run (`trust::file_state`, which never asks and counts
-   only a remembered yes). Until slice 4, `ask` declines side effects, as a
+   only a remembered yes). Until slice 4, `ask` declined side effects, as a
    piped `run` does.
 3. **`tick` and the daemon.** `run_due(now)` with the run lock and the
    catch-up rules, `schedule tick` (one pass, then exit), and the daemon loop
@@ -805,7 +805,29 @@ has four items that touch this design:
    `interrupted`, and exits 0.
 4. **Parking** (decision 8). The park state and decision, `OpenTurn::parked`,
    continuing a parked turn on every surface, expiry, and `schedule
-   continue`. Tests as listed in decision 8.
+   continue`. Tests as listed in decision 8. *(Built 2026-12-14.)* Every job
+   run's gate parks (`ApprovalGate::set_parking`), so under `auto` a guarded
+   target parks too. In a job run every call of a step is decided before any
+   runs (`Harness::decide_all`), whatever `parallel_tools` says, so a parked
+   step has run nothing. The parked step is kept in the session's steps with no
+   results, its model call's usage counted once; continuing takes it back
+   (`parked_step`) and runs it through `resolve_call` before any model call,
+   with a notice naming the tool and when it parked, not a line inside the
+   question. `continuable` refuses a parked turn only when the gate would have
+   to ask and cannot (`ask` with no prompt, or a parking gate), so a continue
+   under `--approval auto` or `deny` runs the step as that mode says. A new
+   turn in a parked session answers the step first ("the user started a new
+   turn instead", `decline_parked`), so the history stays valid. `schedule
+   continue` asks at a terminal; without one, a parked run is refused, and any
+   other run that reaches a question parks again. An expired run, its step
+   answered as declined, is continuable too. Expiry is a constant (72 hours)
+   until slice 6. Left for later: a run continued through `run --session
+   --continue` rather than `schedule continue` keeps its job's record `parked`
+   (holding the job) until it expires, since the job's record is written only
+   by the runner; `run --json`'s `stop_reason: "parked"` is not added, since a
+   job run never goes through `run --json`; the sub-agent case is covered by
+   the gate's unit test, not a CLI test. Python's models read a parked
+   session, but a new turn in Python would send the unanswered calls.
 5. **The tools.** `schedule_create`, `schedule_cancel` (guarded), and
    `schedule_list`. Tests: creation refused under `deny`, *asked under
    `auto`*, refused with no prompt, and landing in the store; no workspace

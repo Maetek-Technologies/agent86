@@ -106,10 +106,15 @@ impl Home {
     }
 
     async fn run(&self, args: &[&str]) -> Output {
+        let command = self.command(args);
+        output_of(command).await
+    }
+
+    /// `args` run from the job's workspace, as a user continuing its session would.
+    async fn run_in_project(&self, args: &[&str]) -> Output {
         let mut command = self.command(args);
-        tokio::task::spawn_blocking(move || command.output().unwrap())
-            .await
-            .unwrap()
+        command.current_dir(self.project());
+        output_of(command).await
     }
 
     fn trace_kinds(&self) -> Vec<Value> {
@@ -126,6 +131,13 @@ impl Drop for Home {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+/// Run `command` off the test's runtime, which the mock server needs.
+async fn output_of(mut command: Command) -> Output {
+    tokio::task::spawn_blocking(move || command.output().unwrap())
+        .await
+        .unwrap()
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -186,23 +198,143 @@ async fn a_job_runs_in_a_fresh_session_and_its_run_is_recorded() {
     assert_eq!(shown["last_run"]["status"], "ok");
 }
 
-#[tokio::test]
-async fn under_ask_a_side_effect_is_declined_with_nobody_to_ask() {
-    let server = MockServer::start(vec![
-        sse_tool_calls(&[(
-            "a",
+/// A job under `ask` whose one step reads the notes and writes `out.txt`, run
+/// once: it parks (docs/scheduling.md decision 8).
+async fn parked_job(name: &str, after: Vec<Reply>) -> (MockServer, Home, String) {
+    let mut replies = vec![sse_tool_calls(&[
+        ("a", "read_file", r#"{"path":"notes.txt"}"#),
+        (
+            "b",
             "write_file",
             r#"{"path":"out.txt","content":"written"}"#,
-        )]),
-        sse_text("Could not write.", "stop"),
-    ])
-    .await;
-    let home = Home::new("ask", &server);
+        ),
+    ])];
+    replies.extend(after);
+    let server = MockServer::start(replies).await;
+    let home = Home::new(name, &server);
+    std::fs::write(home.project().join("notes.txt"), "remember the milk\n").unwrap();
     home.write_job(json!({"approval": "ask"}));
     let output = home.run(&["schedule", "run", "job-0000abcd"]).await;
-    assert!(output.status.success(), "{}", text(&output.stderr));
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("job job-0000abcd: parked"), "{stderr}");
+    assert!(stderr.contains("approve write_file?"), "{stderr}");
+    assert!(
+        stderr.contains("schedule continue job-0000abcd"),
+        "{stderr}"
+    );
+    let session = home.job()["last_run"]["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (server, home, session)
+}
+
+#[tokio::test]
+async fn under_ask_a_run_parks_before_its_step_runs_and_waits_for_someone_to_ask() {
+    let (server, home, session) = parked_job("ask", vec![sse_text("Wrote it.", "stop")]).await;
+    assert_eq!(server.requests().len(), 1);
     assert!(!home.project().join("out.txt").exists());
-    assert_eq!(home.job()["last_run"]["status"], "ok");
+    let job = home.job();
+    assert_eq!(job["last_run"]["status"], "parked");
+    let question = job["last_run"]["output"].as_str().unwrap();
+    assert!(question.contains("out.txt"), "{question}");
+    let traced: Vec<_> = home
+        .trace_kinds()
+        .iter()
+        .map(|event| event["status"].clone())
+        .collect();
+    assert_eq!(traced, [json!("parked")]);
+
+    let listed = text(&home.run(&["schedule", "list"]).await.stdout);
+    assert!(listed.contains("last parked"), "{listed}");
+    assert!(listed.contains("waiting: approve write_file?"), "{listed}");
+
+    // Without a terminal, nobody can be asked: both continues are refused, and
+    // nothing changes.
+    let output = home.run(&["schedule", "continue", "job-0000abcd"]).await;
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(
+        stderr.contains("waiting for approval of write_file"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("at a terminal"), "{stderr}");
+    let output = home
+        .run_in_project(&["run", "--session", &session, "--continue"])
+        .await;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("waiting for approval of write_file"));
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(home.job()["last_run"]["status"], "parked");
+
+    // Continued where nothing has to be asked (`--approval auto`), the parked
+    // step runs, then the turn goes on.
+    let output = home
+        .run_in_project(&[
+            "--approval",
+            "auto",
+            "run",
+            "--session",
+            &session,
+            "--continue",
+        ])
+        .await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(text(&output.stdout).trim(), "Wrote it.");
+    assert_eq!(
+        std::fs::read_to_string(home.project().join("out.txt")).unwrap(),
+        "written"
+    );
+    let sent = server.requests()[1].body["messages"].clone();
+    let answered: Vec<&str> = sent
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["tool_call_id"].as_str())
+        .collect();
+    assert_eq!(answered, ["a", "b"]);
+}
+
+#[tokio::test]
+async fn a_run_parked_too_long_expires_its_step_is_declined_and_the_job_fires_again() {
+    let (server, home, session) = parked_job(
+        "expire",
+        vec![sse_text("Ran again.", "stop"), sse_text("Left it.", "stop")],
+    )
+    .await;
+    // Parked 73 hours ago, and due.
+    let mut store: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.store()).unwrap()).unwrap();
+    store["jobs"][0]["last_run"]["ended_at"] = json!(at(-73 * 3600));
+    store["jobs"][0]["next_fire"] = json!(at(-60));
+    std::fs::write(home.store(), serde_json::to_string(&store).unwrap()).unwrap();
+
+    let output = home.run(&["schedule", "tick"]).await;
+    let stderr = text(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("parked run waited too long and expired"),
+        "{stderr}"
+    );
+    let job = home.job();
+    assert_eq!(job["run_count"], 2, "fired again once released");
+    assert_eq!(job["last_run"]["status"], "ok");
+    assert_ne!(job["last_run"]["session_id"], json!(session));
+    assert!(!home.project().join("out.txt").exists());
+
+    // The expired session's step was answered as declined, so it continues
+    // without anyone to ask.
+    let output = home
+        .run_in_project(&["run", "--session", &session, "--continue"])
+        .await;
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let sent = server.requests().last().unwrap().body.to_string();
+    assert!(
+        sent.contains("parked for 72 hours with no answer"),
+        "{sent}"
+    );
+    assert!(!home.project().join("out.txt").exists());
 }
 
 #[tokio::test]

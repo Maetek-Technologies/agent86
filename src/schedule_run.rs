@@ -1,5 +1,5 @@
 //! Running scheduled jobs, beyond Python ([docs/scheduling.md](../docs/scheduling.md),
-//! decisions 2, 4, 5, 6, and 9; 1.5.0, slices 2 and 3).
+//! decisions 2, 4, 5, 6, 8, and 9; 1.5.0, slices 2 to 4).
 //!
 //! A run is an ordinary agent86 turn in a fresh session, built by
 //! [`setup::assemble_in`](crate::setup::assemble_in) for the job's workspace with
@@ -26,8 +26,14 @@
 //! is recorded as the run's status rather than returned, so the job always shows
 //! what happened to its last run.
 //!
-//! Until parking (slice 4), a job under `ask` has its side-effecting calls
-//! declined, as a piped `run` does.
+//! **Parking** (decision 8). A run's gate parks instead of asking: the first
+//! step with a call that would be asked about (a side effect under `ask`, a
+//! guarded target, a scope's `confirm` tool) ends the turn with none of that
+//! step run, and the run is recorded `parked`, with its question. The job does
+//! not fire again until the run is continued (`agent86 schedule continue` at a
+//! terminal, which asks the question, or any surface's tier-2 continue) or a
+//! tick finds it parked longer than [`DEFAULT_PARK_EXPIRY_H`], which answers the
+//! step as declined and records the run `expired`.
 
 use crate::agent::{CancelToken, Harness, HarnessError};
 use crate::config::{load_config, ConfigPaths, Overrides};
@@ -52,6 +58,10 @@ pub const DEFAULT_TICK_S: u64 = 60;
 /// How late a one-shot may still fire, until `[schedule] grace_s` (slice 6): an
 /// hour, so a laptop woken soon after the time still runs it.
 pub const DEFAULT_GRACE_S: u64 = 60 * 60;
+
+/// How long a parked run waits for the user, until `[schedule] park_expiry_h`
+/// (slice 6): three days.
+pub const DEFAULT_PARK_EXPIRY_H: u64 = 72;
 
 /// Why the run fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +113,8 @@ pub struct Runner {
     pub home: PathBuf,
     /// How late a one-shot may fire ([`DEFAULT_GRACE_S`]).
     pub grace_s: u64,
+    /// How long a parked run waits ([`DEFAULT_PARK_EXPIRY_H`]).
+    pub park_expiry_h: u64,
     pub stop: Stop,
 }
 
@@ -117,6 +129,8 @@ pub struct TickReport {
     pub missed: Vec<String>,
     /// Jobs not fired because their last run is still parked.
     pub held: Vec<String>,
+    /// Parked runs that waited past `park_expiry_h`, now `expired`.
+    pub expired: Vec<String>,
     /// The runs made, by job id.
     pub ran: Vec<(String, RunRecord)>,
 }
@@ -144,6 +158,7 @@ impl Runner {
             store: Scheduler::under_home(home),
             home: home.to_owned(),
             grace_s: DEFAULT_GRACE_S,
+            park_expiry_h: DEFAULT_PARK_EXPIRY_H,
             stop: Stop::default(),
         }
     }
@@ -174,6 +189,10 @@ impl Runner {
         };
         let mut report = TickReport::default();
         let grace_s = self.grace_s;
+        let expiry = self.park_expiry_h;
+        let expiry_note = expired_note(expiry);
+        let expire_after = jiff::SignedDuration::from_hours(expiry.min(i64::MAX as u64) as i64);
+        let mut expired = Vec::new();
         let due = self.store.update(|jobs| {
             let mut due = Vec::new();
             for job in jobs.iter_mut() {
@@ -183,6 +202,19 @@ impl Runner {
                         run.ended_at = Some(now);
                         run.pid = None;
                         report.interrupted.push(job.id.clone());
+                    }
+                    let parked_at = run.ended_at.unwrap_or(run.started_at);
+                    let waited = parked_at
+                        .checked_add(expire_after)
+                        .is_ok_and(|deadline| deadline <= now);
+                    if run.status == RunStatus::Parked && waited {
+                        run.status = RunStatus::Expired;
+                        run.ended_at = Some(now);
+                        run.output = Some(expiry_note.clone());
+                        report.expired.push(job.id.clone());
+                        if let Some(session) = run.session_id.clone() {
+                            expired.push((job.clone(), session));
+                        }
                     }
                 }
                 let Some(next_fire) = job.next_fire.filter(|_| job.enabled) else {
@@ -227,6 +259,12 @@ impl Runner {
             }
             Ok(due)
         })?;
+        // The expired runs' steps are answered as declined, so their sessions are
+        // valid histories again; best effort, since a new turn in the session
+        // does the same.
+        for (job, session) in expired {
+            self.decline_session(&job, &session, &expiry_note);
+        }
         for (id, next) in due {
             if self.stop.requested() {
                 break;
@@ -282,10 +320,18 @@ impl Runner {
     }
 
     /// Continue job `id`'s last run (`agent86 schedule continue`): one that was
-    /// interrupted, stopped by the breaker, or failed, from its last saved step
-    /// (checkpointing tier 2), in the same session. Refused, with nothing
-    /// recorded, when the run cannot be continued.
-    pub fn continue_job(&self, id: &str, now: Timestamp) -> Result<RunRecord, StoreError> {
+    /// interrupted, stopped by the breaker, failed, parked, or expired, from its
+    /// last saved step (checkpointing tier 2), in the same session. With
+    /// `prompt` (a terminal), the run's questions are asked there, a parked
+    /// step's first; without, the run parks as a scheduled run does, and a parked
+    /// run is refused. Refused, with nothing recorded, when the run cannot be
+    /// continued.
+    pub fn continue_job(
+        &self,
+        id: &str,
+        now: Timestamp,
+        prompt: Option<crate::approval::ApprovalPrompt>,
+    ) -> Result<RunRecord, StoreError> {
         let RunLock::Held(_lock) = self.store.try_run_lock()? else {
             return Err(StoreError::RunBusy);
         };
@@ -304,15 +350,23 @@ impl Runner {
         };
         let continuable = matches!(
             last.status,
-            RunStatus::Interrupted | RunStatus::Stopped | RunStatus::Failed
+            RunStatus::Interrupted
+                | RunStatus::Stopped
+                | RunStatus::Failed
+                | RunStatus::Parked
+                | RunStatus::Expired
         );
         let Some(session_id) = last.session_id.clone().filter(|_| continuable) else {
             return refuse(format!("its last run is {}", last.status.as_str()));
         };
-        let prepared = match self.prepare(&job) {
+        let mut prepared = match self.prepare(&job) {
             Ok(prepared) => prepared,
             Err(message) => return refuse(message),
         };
+        if let Some(prompt) = prompt {
+            prepared.harness.gate.prompt = Some(prompt);
+            prepared.harness.gate.set_parking(false);
+        }
         let Some(mut state) = prepared
             .store
             .as_ref()
@@ -370,7 +424,8 @@ impl Runner {
                 Ok(report) => {
                     let did = !report.ran.is_empty()
                         || !report.interrupted.is_empty()
-                        || !report.missed.is_empty();
+                        || !report.missed.is_empty()
+                        || !report.expired.is_empty();
                     if did {
                         notice(Ok(&report));
                     }
@@ -493,6 +548,8 @@ impl Runner {
                 SetupError::Model(message) | SetupError::Workspace(message) => message,
             })?;
         let mut harness = assembly.harness;
+        // Nobody is here: a call that would be asked about parks the run.
+        harness.gate.set_parking(true);
         if let Some(specialty) = &specialty {
             // A project specialty must have been approved already: nobody is here
             // to approve it, and the gate has no prompt.
@@ -547,22 +604,13 @@ impl Runner {
         result: Result<String, HarnessError>,
     ) -> Ended {
         let cost_usd = state.last_turn.as_ref().map(|turn| turn.cost_usd);
-        let (status, output) = match &result {
-            // A stop cancels the turn at a safe point, which ends it without an
-            // error; it is continuable, like a crash.
-            _ if self.stop.requested() => (
-                RunStatus::Interrupted,
-                "stopped by the daemon's shutdown".to_owned(),
-            ),
-            Ok(_) => (
-                RunStatus::Ok,
-                harness
-                    .guardrails
-                    .inspect_egress(final_answer(&state.messages))
-                    .1,
-            ),
-            Err(error @ HarnessError::CircuitTripped(_)) => (RunStatus::Stopped, error.to_string()),
-            Err(error) => (RunStatus::Failed, error.to_string()),
+        let parked = state
+            .open_turn
+            .as_ref()
+            .and_then(|open| open.parked.as_ref());
+        let (status, output) = match (&result, parked) {
+            (Ok(_), Some(parked)) => (RunStatus::Parked, parked.question.clone()),
+            _ => self.status_of(harness, state, &result),
         };
         harness.recorder.event(
             &state.session_id,
@@ -580,6 +628,52 @@ impl Runner {
             output,
         }
     }
+
+    /// The status and output of a turn that did not park.
+    fn status_of(
+        &self,
+        harness: &Harness,
+        state: &AgentState,
+        result: &Result<String, HarnessError>,
+    ) -> (RunStatus, String) {
+        match result {
+            // A stop cancels the turn at a safe point, which ends it without an
+            // error; it is continuable, like a crash.
+            _ if self.stop.requested() => (
+                RunStatus::Interrupted,
+                "stopped by the daemon's shutdown".to_owned(),
+            ),
+            Ok(_) => (
+                RunStatus::Ok,
+                harness
+                    .guardrails
+                    .inspect_egress(final_answer(&state.messages))
+                    .1,
+            ),
+            Err(error @ HarnessError::CircuitTripped(_)) => (RunStatus::Stopped, error.to_string()),
+            Err(error) => (RunStatus::Failed, error.to_string()),
+        }
+    }
+
+    /// Answer a parked session's step as declined with `reason`, and save it.
+    fn decline_session(&self, job: &Job, session_id: &str, reason: &str) {
+        let Ok(prepared) = self.prepare(job) else {
+            return;
+        };
+        let Some(store) = prepared.store.as_ref() else {
+            return;
+        };
+        if let Ok(Some(mut state)) = store.load(session_id) {
+            if crate::agent::decline_parked(&mut state, reason) {
+                save(Some(store), &state);
+            }
+        }
+    }
+}
+
+/// What an expired run's step is answered with, and its record says.
+pub fn expired_note(hours: u64) -> String {
+    format!("parked for {hours} hours with no answer")
 }
 
 fn running(session_id: String, now: Timestamp) -> RunRecord {

@@ -198,6 +198,22 @@ pub struct ApprovalDecision {
     pub reason: &'static str,
 }
 
+/// Why a call in a job run was not asked about but parked (beyond Python;
+/// `docs/scheduling.md` decision 8).
+pub const PARKED: &str = "parked until the user answers";
+
+/// Why a sub-agent's question in a job run is declined: parking a sub-agent comes
+/// later (`docs/scheduling.md` decision 8, first slice).
+pub const SUBAGENT_IN_JOB: &str =
+    "a sub-agent in a scheduled job's run cannot ask for approval; nobody is there to answer";
+
+impl ApprovalDecision {
+    /// Whether the call was parked rather than decided ([`ApprovalGate::set_parking`]).
+    pub fn parked(&self) -> bool {
+        !self.approved && self.reason == PARKED
+    }
+}
+
 /// One question at a time (beyond Python): approval, limit, and secret prompts all
 /// pass through one queue, because sub-agents running in parallel can each reach a
 /// prompt, and a terminal or an editor answers one at a time. Questions are asked
@@ -358,6 +374,11 @@ pub struct ApprovalGate {
     /// Python): an editor offers one remembering option for it, which a call's
     /// prompt cannot.
     pub specialty_prompt: Option<CallApprovalPrompt>,
+    /// Beyond Python: a scheduled job's run, where a call that would be asked
+    /// about parks the turn instead ([`ApprovalGate::set_parking`]).
+    parking: std::sync::atomic::AtomicBool,
+    /// The main loop's call that parked, with its question, for the loop to take.
+    parked: Mutex<Option<(String, ApprovalPreview)>>,
 }
 
 impl ApprovalGate {
@@ -368,7 +389,57 @@ impl ApprovalGate {
             call_prompt: None,
             queue: PromptQueue::default(),
             specialty_prompt: None,
+            parking: Default::default(),
+            parked: Mutex::new(None),
         }
+    }
+
+    /// Park instead of asking (beyond Python; `docs/scheduling.md` decision 8):
+    /// set by a scheduled job's run only, where nobody is there. A main-loop call
+    /// that would be asked about (under `ask`, a guarded target, a scope's
+    /// `confirm` tool) is then decided [`PARKED`], and the loop ends the turn
+    /// before any of its step runs; a sub-agent's is declined ([`SUBAGENT_IN_JOB`]).
+    /// A call `deny` or a scope refuses is still refused.
+    pub fn set_parking(&self, parking: bool) {
+        self.parking
+            .store(parking, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn parking(&self) -> bool {
+        self.parking.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The call that parked last, with the question it would have been asked.
+    pub fn take_parked(&self) -> Option<(String, ApprovalPreview)> {
+        self.parked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// In the park state, park `call` (or, for a sub-agent's, decline it)
+    /// instead of asking; `None` when not parking.
+    fn park(
+        &self,
+        call: &ToolCall,
+        ctx: &ToolContext,
+        preview: impl FnOnce() -> ApprovalPreview,
+    ) -> Option<ApprovalDecision> {
+        if !self.parking() {
+            return None;
+        }
+        if ctx.subagent.is_some() {
+            return Some(ApprovalDecision {
+                approved: false,
+                reason: SUBAGENT_IN_JOB,
+            });
+        }
+        *self.parked.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((call.id.clone(), preview()));
+        Some(ApprovalDecision {
+            approved: false,
+            reason: PARKED,
+        })
     }
 
     /// Ask `preview` of whichever prompt is installed, or `None` when nobody can be
@@ -403,19 +474,26 @@ impl ApprovalGate {
             if mode == ApprovalMode::Deny {
                 return decision(false, "blocked by approval policy (deny)");
             }
+            let confirm_preview = || {
+                let mut preview = build_preview(tool, call, ctx);
+                preview.warning = Some(format!(
+                    "The '{}' sub-agent always asks before running {}.",
+                    scope.label,
+                    tool.name()
+                ));
+                preview.agent = Some(scope.label.clone());
+                preview
+            };
+            if let Some(parked) = self.park(call, ctx, confirm_preview) {
+                return parked;
+            }
             if !self.can_ask() {
                 return decision(
                     false,
                     "this sub-agent's calls to this tool need approval, and no prompt is available",
                 );
             }
-            let mut preview = build_preview(tool, call, ctx);
-            preview.warning = Some(format!(
-                "The '{}' sub-agent always asks before running {}.",
-                scope.label,
-                tool.name()
-            ));
-            preview.agent = Some(scope.label.clone());
+            let preview = confirm_preview();
             return if self.ask(tool, call, &preview) == Some(true) {
                 decision(true, "approved by user")
             } else {
@@ -431,6 +509,15 @@ impl ApprovalGate {
             if mode == ApprovalMode::Deny {
                 return decision(false, "blocked by approval policy (deny)");
             }
+            let guarded_preview = || {
+                let mut preview = build_preview(tool, call, ctx);
+                preview.warning = Some(guarded_warning(&path));
+                preview.agent = scope.map(|scope| scope.label.clone());
+                preview
+            };
+            if let Some(parked) = self.park(call, ctx, guarded_preview) {
+                return parked;
+            }
             if !self.can_ask() {
                 return decision(
                     false,
@@ -438,9 +525,7 @@ impl ApprovalGate {
                      prompt is available",
                 );
             }
-            let mut preview = build_preview(tool, call, ctx);
-            preview.warning = Some(guarded_warning(&path));
-            preview.agent = scope.map(|scope| scope.label.clone());
+            let preview = guarded_preview();
             return if self.ask(tool, call, &preview) == Some(true) {
                 decision(true, "approved by user")
             } else {
@@ -451,15 +536,23 @@ impl ApprovalGate {
             ApprovalMode::Auto => decision(true, "auto-approved"),
             ApprovalMode::Deny => decision(false, "blocked by approval policy (deny)"),
             ApprovalMode::Ask => {
+                let ask_preview = || {
+                    let mut preview = build_preview(tool, call, ctx);
+                    // Beyond Python: the user is told which sub-agent asks.
+                    if let Some(scope) = scope {
+                        preview.warning =
+                            Some(format!("Asked by the '{}' sub-agent.", scope.label));
+                        preview.agent = Some(scope.label.clone());
+                    }
+                    preview
+                };
+                if let Some(parked) = self.park(call, ctx, ask_preview) {
+                    return parked;
+                }
                 if !self.can_ask() {
                     return decision(false, "approval required but no prompt available");
                 }
-                let mut preview = build_preview(tool, call, ctx);
-                // Beyond Python: the user is told which sub-agent asks.
-                if let Some(scope) = scope {
-                    preview.warning = Some(format!("Asked by the '{}' sub-agent.", scope.label));
-                    preview.agent = Some(scope.label.clone());
-                }
+                let preview = ask_preview();
                 if self.ask(tool, call, &preview) == Some(true) {
                     decision(true, "approved by user")
                 } else {
@@ -618,6 +711,14 @@ pub fn prompt_text(color: bool, tool_name: &str, preview: &ApprovalPreview) -> S
     });
     text.push_str("  [y/N] ");
     text
+}
+
+/// A parked call's question as plain text, for the job's record and the session
+/// (beyond Python): the warning, if any, then the detail, capped as the prompt
+/// caps it, then `approve <tool>?`.
+pub fn question_text(tool_name: &str, preview: &ApprovalPreview) -> String {
+    let text = prompt_text(false, tool_name, preview);
+    text.trim().trim_end_matches("[y/N]").trim_end().to_owned()
 }
 
 fn ask(out: &mut dyn Write, color: bool, tool_name: &str, preview: &ApprovalPreview) -> bool {
@@ -822,6 +923,70 @@ mod tests {
         );
         // A question arriving after the cancel is declined at once.
         assert!(queue.ask(question("c"), || ()).is_none());
+    }
+
+    #[test]
+    fn a_parking_gate_parks_what_it_would_ask_and_refuses_what_it_would_refuse() {
+        // Beyond Python (docs/scheduling.md decision 8): a scheduled job's gate.
+        let dir = std::env::temp_dir().join(format!("agent86-parking-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut ctx = ToolContext::new(&dir).unwrap();
+        let registry = crate::tools::builtin_registry();
+        let write = registry.get("write_file").unwrap();
+        let read = registry.get("read_file").unwrap();
+        let call = |name: &str, arguments: serde_json::Value| ToolCall {
+            id: "c1".into(),
+            name: name.into(),
+            arguments: arguments.as_object().unwrap().clone(),
+        };
+        let plain = call(
+            "write_file",
+            serde_json::json!({"path": "a.txt", "content": "x"}),
+        );
+        let guarded = call(
+            "write_file",
+            serde_json::json!({"path": ".agent86/config.toml", "content": "x"}),
+        );
+        let gate = ApprovalGate::new(ApprovalMode::Ask, None);
+        gate.set_parking(true);
+
+        let decision = gate.decide(write.as_ref(), &plain, &ctx);
+        assert!(decision.parked(), "{decision:?}");
+        let (id, preview) = gate.take_parked().unwrap();
+        assert_eq!(id, "c1");
+        let question = question_text("write_file", &preview);
+        assert!(question.ends_with("approve write_file?"), "{question}");
+        assert!(question.contains("a.txt"), "{question}");
+        let read_call = call("read_file", serde_json::json!({"path": "a.txt"}));
+        assert!(gate.decide(read.as_ref(), &read_call, &ctx).approved);
+
+        // `auto` runs a plain write, and still parks a guarded one.
+        gate.set_mode(ApprovalMode::Auto);
+        assert!(gate.decide(write.as_ref(), &plain, &ctx).approved);
+        assert!(gate.decide(write.as_ref(), &guarded, &ctx).parked());
+        let (_, preview) = gate.take_parked().unwrap();
+        assert!(preview.warning.is_some());
+
+        // `deny` refuses, as asking would not change it.
+        gate.set_mode(ApprovalMode::Deny);
+        let refused = gate.decide(write.as_ref(), &guarded, &ctx);
+        assert!(!refused.approved && !refused.parked(), "{refused:?}");
+
+        // A sub-agent's question is declined, not parked.
+        gate.set_mode(ApprovalMode::Ask);
+        ctx.subagent = Some(std::sync::Arc::new(crate::subagent::SubagentRun::new(
+            1, "writer", 1,
+        )));
+        let declined = gate.decide(write.as_ref(), &plain, &ctx);
+        assert_eq!(declined.reason, SUBAGENT_IN_JOB);
+        assert!(gate.take_parked().is_none());
+
+        // Off again, it asks (here: nobody to ask, so it declines).
+        ctx.subagent = None;
+        gate.set_parking(false);
+        let declined = gate.decide(write.as_ref(), &plain, &ctx);
+        assert!(!declined.approved && !declined.parked(), "{declined:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
