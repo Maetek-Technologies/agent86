@@ -1,0 +1,13 @@
+# Written by `agent86 schedule install-service`; `agent86 schedule uninstall-service` removes it.
+[Unit]
+Description=Run agent86 scheduled jobs every 60 seconds
+
+[Timer]
+OnStartupSec=60
+OnCalendar=*-*-* *:0/1:00
+Persistent=true
+AccuracySec=1s
+Unit=agent86-schedule.service
+
+[Install]
+WantedBy=timers.target

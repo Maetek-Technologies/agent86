@@ -877,7 +877,7 @@ has four items that touch this design:
    terminal: each job not seen before, the runs that ended since the last
    look, and each parked run with its question, every time until it is
    answered; `~/.agent86/schedule-seen.json` remembers what was shown. The
-   tick checking the service entry's binary path comes with slice 8.
+   tick checking the service entry's binary path came with slice 8.
 7. **Desktop notifications** (`src/notify.rs`), with `notify` per job and
    in `[schedule]`. Tests: the command line per OS, and which statuses
    notify under each setting.
@@ -904,6 +904,28 @@ has four items that touch this design:
    runner, the binary path per install kind, and a missing path reported by
    `status`. An opt-in live test per OS, like `tests/os_keyring.rs`, installs,
    sees one tick, and uninstalls; it stays out of CI.
+   *(Built 2026-12-14.)* `agent86 schedule install-service` (run again to
+   replace the entry), `uninstall-service`, and `status`. The definitions are
+   pure functions of the binary, `tick_s`, `PATH`, and the home directory,
+   checked against `tests/fixtures/service/` on every platform (the Task
+   Scheduler XML byte for byte, CRLF). systemd: `OnCalendar` when `tick_s`
+   divides a minute, an hour, or a day evenly, else `OnUnitActiveSec` (which
+   has no `Persistent=` catch-up); units go under `$XDG_CONFIG_HOME` when it
+   is set. Windows: the repetition is whole minutes, at least one (Task
+   Scheduler's floor), and the tick runs through `conhost.exe --headless` so
+   no console window opens each minute; the task gets the user's own
+   environment, so it sets no `PATH`. What was installed is recorded in
+   `~/.agent86/schedule-service.json`, which `status` and `uninstall-service`
+   read (nothing recorded: neither runs a service manager), and `tick` logs and
+   warns when the binary it names is gone. The key warning names each
+   provider a job would use (the jobs' models, `[schedule] default_model`,
+   `[model] default`) whose `api_key_env` is set here and whose key is not in
+   the keyring. Commands go through `service::Runner`; `tests/service.rs`
+   records them. The live test (`AGENT86_TEST_SERVICE_LIVE=1`) installs,
+   asks the service manager, and uninstalls an entry of its own name running
+   `/usr/bin/true` (or `whoami.exe`), never the user's; it does not wait for
+   a tick. Run live on macOS only; the systemd units and the Task Scheduler
+   XML are not yet checked against a real systemd or Windows.
 9. **Docs, ADR 0007, and the plan.**
 
 ## Testing strategy (matching the repo's conventions)

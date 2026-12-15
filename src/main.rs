@@ -201,6 +201,17 @@ enum ScheduleCommand {
 
     /// Stay in the foreground and run jobs as they come due, until Ctrl+C.
     Daemon,
+
+    /// Install a per-user OS entry (a systemd user timer, a LaunchAgent, or a
+    /// Task Scheduler task) that runs `schedule tick` every `[schedule] tick_s`;
+    /// run again to replace it.
+    InstallService,
+
+    /// Remove the entry install-service made.
+    UninstallService,
+
+    /// Whether the OS entry is installed and loaded, and its binary still there.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -1872,6 +1883,12 @@ fn schedule_command(command: ScheduleCommand, stderr: &Stderr) -> ExitCode {
         }
         ScheduleCommand::Tick => match runner.tick(jiff::Timestamp::now()) {
             Ok(report) => {
+                // The entry calling this may be an old one whose binary an
+                // update moved; say so where the user will look.
+                if let Some(warning) = agent86::service::missing_binary(&runner.home) {
+                    runner.log.write(jiff::Timestamp::now(), &warning);
+                    stderr.warn(&warning);
+                }
                 report_tick(&report, stderr);
                 ExitCode::SUCCESS
             }
@@ -1903,7 +1920,139 @@ fn schedule_command(command: ScheduleCommand, stderr: &Stderr) -> ExitCode {
             stderr.dim("stopped");
             ExitCode::SUCCESS
         }
+        ScheduleCommand::InstallService => install_service(&runner, stderr),
+        ScheduleCommand::UninstallService => {
+            match agent86::service::uninstall(&runner.home, &agent86::service::System) {
+                Ok(Some(record)) => {
+                    stderr.dim(&format!("removed {}", record.name));
+                    ExitCode::SUCCESS
+                }
+                Ok(None) => {
+                    stderr.dim("no service is installed");
+                    ExitCode::SUCCESS
+                }
+                Err(error) => fail(&error),
+            }
+        }
+        ScheduleCommand::Status => service_status(&runner, stderr),
     }
+}
+
+/// `agent86 schedule install-service`.
+fn install_service(runner: &agent86::schedule_run::Runner, stderr: &Stderr) -> ExitCode {
+    use agent86::service;
+    let path = std::env::var("PATH").unwrap_or_default();
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            stderr.error(&format!("could not find the running binary: {error}"));
+            return ExitCode::from(1);
+        }
+    };
+    let cargo_bin = agent86::update::cargo_bin();
+    let installer = std::env::var(agent86::update::INSTALLER_ENV).ok();
+    let install =
+        agent86::update::Install::detect(&exe, installer.as_deref(), cargo_bin.as_deref());
+    let os = service::Os::current();
+    let spec = service::ServiceSpec {
+        os,
+        name: if os == service::Os::Launchd {
+            service::LABEL.into()
+        } else {
+            service::NAME.into()
+        },
+        binary: service::service_binary(install, &exe, cargo_bin.as_deref(), &path),
+        tick_s: runner.settings.tick_s(),
+        path,
+        home: runner.home.clone(),
+        user: windows_user(),
+    };
+    let xdg = std::env::var_os("XDG_CONFIG_HOME").map(std::path::PathBuf::from);
+    let record = match service::install(
+        &spec,
+        &service::System,
+        xdg.as_deref(),
+        jiff::Timestamp::now(),
+    ) {
+        Ok(record) => record,
+        Err(error) => {
+            stderr.error(&agent86::escape::show_controls(&error));
+            return ExitCode::from(1);
+        }
+    };
+    stderr.dim(&format!(
+        "installed {}: runs {} schedule tick every {} s",
+        record.name,
+        record.binary.display(),
+        record.tick_s
+    ));
+    // A service starts with almost none of this shell's environment.
+    if let Ok(config) = agent86::schedule_run::user_config(&runner.home) {
+        let models: Vec<String> = (runner.store.load().unwrap_or_default().into_iter())
+            .filter_map(|job| job.model)
+            .collect();
+        let providers = service::providers_used(&config, &models);
+        for (provider, variable) in
+            service::keys_only_in_environment(&config, &providers, &OsKeyring, &|name| {
+                std::env::var(name).ok()
+            })
+        {
+            stderr.warn(&format!(
+                "{provider}'s key is only in ${variable}, which the service will not see; \
+                 `agent86 keys set {provider}` puts it in the keyring"
+            ));
+        }
+    }
+    if !runner.settings.enabled {
+        stderr.warn("[schedule] enabled = false, so each tick will do nothing until it is on");
+    }
+    ExitCode::SUCCESS
+}
+
+/// `DOMAIN\user` for the Windows task; empty elsewhere.
+fn windows_user() -> String {
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    match std::env::var("USERDOMAIN") {
+        Ok(domain) if !domain.is_empty() && !user.is_empty() => format!("{domain}\\{user}"),
+        _ => user,
+    }
+}
+
+/// `agent86 schedule status`.
+fn service_status(runner: &agent86::schedule_run::Runner, stderr: &Stderr) -> ExitCode {
+    let mut stdout = std::io::stdout().lock();
+    let Some(status) = agent86::service::status(&runner.home, &agent86::service::System) else {
+        let _ = writeln!(
+            stdout,
+            "service: not installed (agent86 schedule install-service)"
+        );
+        return ExitCode::SUCCESS;
+    };
+    let loaded = match status.active {
+        Some(true) => "active",
+        Some(false) => "installed but not active",
+        None => "installed (could not ask the service manager)",
+    };
+    let _ = writeln!(stdout, "service: {} {loaded}", status.installed.name);
+    let _ = writeln!(
+        stdout,
+        "binary: {}{}",
+        status.installed.binary.display(),
+        if status.binary_exists {
+            ""
+        } else {
+            " (missing)"
+        }
+    );
+    let _ = writeln!(stdout, "every: {} s", status.installed.tick_s);
+    let _ = writeln!(stdout, "installed: {}", status.installed.installed_at);
+    if !status.binary_exists {
+        stderr.warn("the binary is gone; run `agent86 schedule install-service` again");
+    }
+    if !runner.settings.enabled {
+        stderr.warn("[schedule] enabled = false");
+    }
+    ExitCode::SUCCESS
 }
 
 /// A run's outcome: the answer on stdout, the status on stderr, exit 1 unless ok.

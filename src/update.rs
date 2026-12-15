@@ -138,7 +138,7 @@ impl Install {
 }
 
 /// `$CARGO_HOME/bin`, or `~/.cargo/bin`.
-fn cargo_bin() -> Option<PathBuf> {
+pub fn cargo_bin() -> Option<PathBuf> {
     std::env::var_os("CARGO_HOME")
         .filter(|home| !home.is_empty())
         .map(PathBuf::from)
