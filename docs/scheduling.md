@@ -791,7 +791,18 @@ has four items that touch this design:
    tests: two overlapping ticks fire a due job once; a tick after a gap
    catches up once; a run left `running` by a killed process becomes
    `interrupted` and `schedule continue` continues it; a short `every` job
-   under the daemon fires, advances, and does not fire twice.
+   under the daemon fires, advances, and does not fire twice. *(Built
+   2026-12-14, with `schedule continue`; `tick_s` and `grace_s` are
+   constants (60 s and an hour) until slice 6's `[schedule]` section.)*
+   Every run takes the run lock, a manual `schedule run` too, so a tick that
+   takes it knows any run still recorded `running` is dead. A due job whose
+   last run is parked is skipped and its next fire advanced, so the skip is
+   not queued. `continue` takes an `interrupted`, `stopped`, or `failed` run
+   on in its own session (tier 2's `continuable`, refused with nothing
+   recorded when it cannot be). The daemon wakes at the soonest next fire or
+   the tick, a failed pass is reported and retried at the next tick, and
+   Ctrl+C cancels the running turn at its next safe point, records it
+   `interrupted`, and exits 0.
 4. **Parking** (decision 8). The park state and decision, `OpenTurn::parked`,
    continuing a parked turn on every surface, expiry, and `schedule
    continue`. Tests as listed in decision 8.
