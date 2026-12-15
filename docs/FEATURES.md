@@ -57,6 +57,22 @@ An Ollama model gets the `num_ctx` its Modelfile sets (`PARAMETER num_ctx 262144
 
 The interface and the plain loop check GitHub for a newer release at most once a day and say so when there is one; `/update` shows how to install it for the way you installed agent86, and `/update now` does it. `[ui] update_check = false` or `AGENT86_NO_UPDATE_CHECK=1` turns the check off, and `run` never checks.
 
+### Scheduled jobs
+
+Beyond Python (built for 1.5.0, not yet released; [ADR 0007](adr/0007-scheduled-jobs.md), design in [scheduling.md](scheduling.md)). Ask the agent to do something later or on a schedule, and it creates a job with `schedule_create`: once (`at`), every so many seconds (`every`), or daily at a time in a time zone, optionally on certain weekdays (`daily_at`). You are asked about every new or cancelled job in every approval mode but `deny`, with the whole definition shown. A job runs in the workspace of the session that created it, and the agent sees only that workspace's jobs (`schedule_list`).
+
+Each time a job is due, agent86 runs its task as a fresh turn, in a new session, with the circuit breaker's limits. A job's `approval` decides what it may do with nobody there:
+
+- `ask` (the default): it reads what it needs, then stops ("parks") at the first step that would ask you, with nothing in that step run. You are told, and `agent86 schedule continue <id>` (or `/resume` the run's session, then `/continue`) asks you the question and carries on. A run left parked for 72 hours (`[schedule] park_expiry_h`) is declined and the job fires again.
+- `deny`: side effects are declined and the run carries on without them.
+- `auto`: side effects run unattended; the question when the job is created names the tools that will.
+
+A job can also name a specialist sub-agent or list the tools it may use. Jobs never get your session's secrets, cannot ask you questions, and cannot create jobs.
+
+To fire jobs, run `agent86 schedule install-service` once: it adds a per-user entry to your OS's scheduler (a systemd user timer on Linux, a LaunchAgent on macOS, a Task Scheduler task on Windows) that runs `agent86 schedule tick` every minute, catching up after sleep; `uninstall-service` removes it and `schedule status` reports on it. The entry never holds a key, so keep provider keys in the keyring (`agent86 keys set <provider>`); `install-service` warns about any that are only in your environment. Without a service manager, `agent86 schedule daemon` runs jobs in the foreground until Ctrl+C.
+
+`agent86 schedule list` shows each job's next fire and last run (and what a parked run is waiting for), `show <id>` the whole job as JSON, `run <id>` runs it now, and `cancel <id>` removes it. The interface and the plain loop say at start-up when there are new jobs, finished runs, or parked runs; desktop notifications tell you when a run needs you (`[schedule] notify`: `attention`, `always`, or `never`, also per job); and every run is logged to `~/.agent86/schedule.log` and traced as `job_*` events. `[schedule]` (`enabled`, `tick_s`, `grace_s`, `default_model`, ...) is read from your user file only, never a project's.
+
 ## Roadmap
 
 - [x] Core provider-neutral vocabulary
@@ -94,7 +110,7 @@ The interface and the plain loop check GitHub for a newer release at most once a
 - [x] 1.3.0: continuing a turn that stopped partway from its last step: `run --session <id> --continue`, `/continue` in the terminal and over ACP, and `Agent::continue_turn` in the embedding API, with the budget carried over, approvals asked again, and nothing continued that would widen what the turn may do (beyond Python; released 2026-12-01; see [checkpointing.md](checkpointing.md))
 - [x] 1.4.0: local models, faster: every request starts with what the one before it sent, so a local server's prompt cache holds and a long session no longer reads its whole conversation again at every turn, plus `[providers.ollama] think` (beyond Python; released 2026-12-04; see [releases/v1.4.0.md](releases/v1.4.0.md))
 - [x] 1.4.1: `AgentBuilder::context_sizing` in the embedding API, so an embedder can turn off context sizing as `[limits] context_sizing = false` does in the CLI, plus serde_json updated past three advisories (beyond Python; released 2026-12-13; see [releases/v1.4.1.md](releases/v1.4.1.md))
-- [ ] 1.5.0: scheduled jobs, which the agent schedules for itself and a per-user OS timer runs with no session open, pausing at an approval instead of failing (beyond Python; planned, see [scheduling.md](scheduling.md))
+- [ ] 1.5.0: scheduled jobs, which the agent schedules for itself and a per-user OS timer runs with no session open, pausing at an approval instead of failing (beyond Python; built 2026-12-14, not yet released; see [Scheduled jobs](#scheduled-jobs) above, [scheduling.md](scheduling.md), and [ADR 0007](adr/0007-scheduled-jobs.md))
 - [ ] 1.5.1: vault secrets (`${secret:NAME}`) in MCP server settings (beyond Python; planned; the release roadmap is in the project plan)
 - [ ] 1.6.0 and 1.6.1: Python and TypeScript bindings over `agent86_core::sdk`: `agent86-core` on PyPI and `@maetek/agent86-core` on npm, with tools, approvals, and callbacks written in either language, plain or async (beyond Python; planned, see [ADR 0004](adr/0004-python-and-typescript-bindings.md))
 - [ ] A harness tuned for local ~27B models: a verification gate, context that keeps the task in a long turn (compaction within the turn, the goal never trimmed, summaries that stack, tool output sized to the window and older results shortened), a stall nudge, a reasoning budget, sampling per specialty, and opt-in orchestration with fresh contexts, each measured against an eval set (beyond Python; accepted 2026-11-25: the eval set and its baseline, compaction that keeps the task, the verification gate (`[verify] command`), context sized to the window (`[limits] context_sizing`), the stall nudge (`[limits] stall_nudge`), and sampling per specialty and provider (`temperature`), plus the platform named in the system prompt, were released in 1.2.3 (2026-11-26, see [releases/v1.2.3.md](releases/v1.2.3.md)); the reasoning budget and the orchestration are not built; see the project plan)
