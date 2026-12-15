@@ -1044,6 +1044,7 @@ impl HarnessBackend {
             eprintln!("sandbox: {note}");
         }
         start_client_servers(&self.config, &mut assembly.harness, &mcp_servers);
+        crate::setup::offer_schedule(&mut assembly.harness);
 
         // Approvals go to the editor, through whichever sink the running turn has.
         let sink: SinkSlot = Arc::default();

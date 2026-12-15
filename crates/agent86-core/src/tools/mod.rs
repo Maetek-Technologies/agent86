@@ -14,6 +14,7 @@ pub mod memory;
 #[cfg(feature = "agent86ui")]
 pub mod render_ui;
 pub mod sandbox;
+pub mod schedule;
 pub mod search;
 pub mod secret;
 pub mod skills;
@@ -112,6 +113,15 @@ pub trait Tool: Send + Sync {
     /// asks about it even in `auto` mode, and declines it with nobody to ask.
     /// Receives the raw arguments and must never fail.
     fn guarded_target(&self, _args: &Map<String, Value>, _ctx: &ToolContext) -> Option<String> {
+        None
+    }
+
+    /// Beyond Python: why this call cannot run here, whatever anyone would answer
+    /// (its arguments fail a check the tool can make before running, or the tool
+    /// is not available in this context). The loop answers the call with it as
+    /// the tool's error, before the approval gate, so nobody is asked about a
+    /// call that would only fail. Receives the raw arguments and must never fail.
+    fn refusal(&self, _args: &Map<String, Value>, _ctx: &ToolContext) -> Option<String> {
         None
     }
 
@@ -892,6 +902,10 @@ pub struct ToolContext {
     /// sub-agent forks have none, since only the main loop draws.
     #[cfg(feature = "agent86ui")]
     pub ui: Option<Arc<crate::agent86ui::UiSession>>,
+    /// The job store, for the schedule tools (beyond Python;
+    /// `docs/scheduling.md`), once a surface offers them. Shared by clones;
+    /// sub-agent forks have none, since only the main loop schedules.
+    pub schedule: Option<Arc<schedule::ScheduleAccess>>,
 }
 
 /// What a specialist sub-agent may do (beyond Python): its tools, approval mode,
@@ -1000,6 +1014,7 @@ impl ToolContext {
             asker: crate::ask::Asker::default(),
             #[cfg(feature = "agent86ui")]
             ui: None,
+            schedule: None,
         })
     }
 
@@ -1027,6 +1042,7 @@ impl ToolContext {
         let mut forked = self.clone();
         forked.active_skill = Arc::new(std::sync::Mutex::new(self.active_skill()));
         forked.asker = crate::ask::Asker::default();
+        forked.schedule = None;
         #[cfg(feature = "agent86ui")]
         {
             forked.ui = None;

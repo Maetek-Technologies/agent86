@@ -62,6 +62,8 @@ pub mod pyjson;
 #[doc(hidden)]
 pub mod router;
 #[doc(hidden)]
+pub mod schedule;
+#[doc(hidden)]
 pub mod schedule_time;
 #[doc(hidden)]
 pub mod secrets;

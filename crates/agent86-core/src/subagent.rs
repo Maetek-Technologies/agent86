@@ -1286,6 +1286,8 @@ impl Harness {
             }
             // Only the main loop asks the user (ADR 0006) or draws UI (ADR 0005).
             specs.retain(|spec| spec.name != crate::ask::ASK_USER);
+            // Only the main loop schedules work (`docs/scheduling.md`, decision 6).
+            specs.retain(|spec| !crate::tools::schedule::NAMES.contains(&spec.name.as_str()));
             #[cfg(feature = "agent86ui")]
             specs.retain(|spec| spec.name != crate::agent86ui::RENDER_UI);
             // The same window discipline as the main loop, with the system message
@@ -1635,6 +1637,12 @@ impl Harness {
             // names the sub-agent, rather than the gate's bare "not executed".
             if !ctx.scope_allows(&call.name) {
                 (self.registry.dispatch(call, ctx), Usage::default())
+            } else if let Some(reason) = tool.refusal(&call.arguments, ctx) {
+                // A call that could only fail (a schedule tool here, where only the
+                // main loop schedules) is answered with why, and nobody is asked.
+                let mut result = crate::tools::failure(&call.name, reason);
+                result.call_id = call.id.clone();
+                (result, Usage::default())
             } else {
                 let decision = self.gate.decide(tool.as_ref(), call, ctx);
                 if !decision.approved {
