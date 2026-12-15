@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Written by `agent86 schedule install-service`; `agent86 schedule uninstall-service` removes it. -->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>com.maetek.agent86.schedule</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/opt/agent 86/bin/agent$86</string>
+		<string>schedule</string>
+		<string>tick</string>
+	</array>
+	<key>StartInterval</key>
+	<integer>60</integer>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>/opt/agent 86/bin:/usr/bin:/bin:/home/a&amp;b/100%$x</string>
+		<key>HOME</key>
+		<string>/home/a&amp;b</string>
+	</dict>
+</dict>
+</plist>

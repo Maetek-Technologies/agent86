@@ -858,6 +858,20 @@ async fn schedule_cancel_removes_a_job() {
     assert!(text(&again.stderr).contains("no scheduled job 'job-0000abcd'"));
 }
 
+/// With nothing installed, `status` and `uninstall-service` say so and run
+/// no service manager; install and the definitions are `tests/service.rs`'s.
+#[tokio::test]
+async fn service_status_with_nothing_installed() {
+    let server = MockServer::start(vec![]).await;
+    let home = Home::new("service", &server);
+    let status = home.run(&["schedule", "status"]).await;
+    assert!(status.status.success(), "{}", text(&status.stderr));
+    assert!(text(&status.stdout).contains("service: not installed"));
+    let removed = home.run(&["schedule", "uninstall-service"]).await;
+    assert!(removed.status.success(), "{}", text(&removed.stderr));
+    assert!(text(&removed.stderr).contains("no service is installed"));
+}
+
 #[tokio::test]
 async fn scheduled_runs_that_need_the_user_send_a_notification() {
     let server = MockServer::start(vec![

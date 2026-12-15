@@ -223,14 +223,7 @@ impl Runner {
 
     /// The runner for `home`, with the user config under it.
     pub fn under_home(home: &Path) -> Result<Self, ConfigError> {
-        let paths = ConfigPaths {
-            user: Some(home.join(".agent86").join("config.toml")),
-            // No project: the runner is the user's, whichever directory it runs in.
-            project: home.join(".agent86").join(".no-project.toml"),
-            project_trust: crate::config::ProjectTrust::Restricted,
-        };
-        let config = load_config(&paths, &Overrides::default())?;
-        Ok(Self::with_config(home, &config))
+        Ok(Self::with_config(home, &user_config(home)?))
     }
 
     /// The runner for the user's own home, or `None` when there is none.
@@ -956,4 +949,16 @@ impl Ended {
             output: "stopped by the daemon's shutdown".into(),
         }
     }
+}
+
+/// The user's own config, without a project layer: what jobs and the runner
+/// start from.
+pub fn user_config(home: &Path) -> Result<crate::config::Config, ConfigError> {
+    let paths = ConfigPaths {
+        user: Some(home.join(".agent86").join("config.toml")),
+        // No project: the runner is the user's, whichever directory it runs in.
+        project: home.join(".agent86").join(".no-project.toml"),
+        project_trust: crate::config::ProjectTrust::Restricted,
+    };
+    load_config(&paths, &Overrides::default())
 }

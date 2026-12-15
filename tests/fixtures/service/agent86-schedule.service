@@ -1,0 +1,9 @@
+# Written by `agent86 schedule install-service`; `agent86 schedule uninstall-service` removes it.
+[Unit]
+Description=agent86 scheduled jobs (one tick)
+
+[Service]
+Type=oneshot
+ExecStart="/opt/agent 86/bin/agent$$86" schedule tick
+Environment="PATH=/opt/agent 86/bin:/usr/bin:/bin:/home/a&b/100%%$x"
+Environment="HOME=/home/a&b"

@@ -20,6 +20,7 @@ pub mod notify;
 pub mod repl;
 pub mod schedule_note;
 pub mod schedule_run;
+pub mod service;
 pub mod session_dirs;
 pub mod setup;
 pub mod ui;
