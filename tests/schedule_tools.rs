@@ -39,7 +39,8 @@ impl Dirs {
     }
 
     fn workspace(&self) -> PathBuf {
-        std::fs::canonicalize(self.0.join("workspace")).unwrap()
+        // As a session holds it: canonical, without Windows' verbatim prefix.
+        agent86::tools::plain_path(&std::fs::canonicalize(self.0.join("workspace")).unwrap())
     }
 
     /// The trace's events of `kind`.
@@ -448,7 +449,10 @@ async fn list_and_cancel_see_only_this_workspaces_jobs() {
         &dirs,
         ApprovalGate::new(ApprovalMode::Auto, Some(yes)),
     );
-    let ours = job_in(&dirs, dirs.workspace(), "Check the build");
+    // Written with the canonical path (on Windows, `\\?\C:\...`), as a
+    // hand-edited store might: still this workspace's.
+    let canonical = std::fs::canonicalize(dirs.0.join("workspace")).unwrap();
+    let ours = job_in(&dirs, canonical, "Check the build");
     let theirs = job_in(
         &dirs,
         std::env::temp_dir().join("elsewhere"),

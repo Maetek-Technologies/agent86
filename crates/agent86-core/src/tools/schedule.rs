@@ -140,6 +140,13 @@ fn workspace(ctx: &ToolContext) -> PathBuf {
     super::plain_path(ctx.policy.workspace())
 }
 
+/// Whether two workspace paths are the same place, with Windows' `\\?\`
+/// verbatim prefix (which `canonicalize` adds and a session's workspace drops)
+/// ignored, so a job written either way is this workspace's.
+fn same_place(a: &Path, b: &Path) -> bool {
+    super::plain_path(a) == super::plain_path(b)
+}
+
 /// The arguments as the registry would dispatch them, with a list sent as a JSON
 /// string already parsed, so a refusal judges what would run.
 fn repaired(tool: &dyn Tool, args: &Map<String, Value>) -> Map<String, Value> {
@@ -560,7 +567,7 @@ fn own_job(args: &Map<String, Value>, ctx: &ToolContext) -> Result<Job, String> 
     let workspace = workspace(ctx);
     match access.store.get(&id) {
         Err(error) => Err(error.to_string()),
-        Ok(Some(job)) if job.workspace == workspace => Ok(job),
+        Ok(Some(job)) if same_place(&job.workspace, &workspace) => Ok(job),
         Ok(_) => Err(format!(
             "no scheduled job '{id}' in this workspace; schedule_list shows them"
         )),
@@ -632,7 +639,7 @@ impl Tool for ScheduleCancelTool {
             .update(|jobs| {
                 let at = jobs
                     .iter()
-                    .position(|j| j.id == job.id && j.workspace == job.workspace);
+                    .position(|j| j.id == job.id && same_place(&j.workspace, &job.workspace));
                 Ok(at.map(|at| jobs.remove(at)))
             })
             .map_err(|error| ToolError::raised("OSError", error.to_string()))?;
@@ -687,7 +694,7 @@ impl Tool for ScheduleListTool {
         // run's output, which the model of this session did not see.
         let listed: Vec<Value> = jobs
             .iter()
-            .filter(|job| job.workspace == workspace)
+            .filter(|job| same_place(&job.workspace, &workspace))
             .map(|job| {
                 let mut entry = json!({
                     "id": job.id,
