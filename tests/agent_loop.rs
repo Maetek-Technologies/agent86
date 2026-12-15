@@ -3555,3 +3555,176 @@ async fn a_continued_turn_keeps_its_error_streak_and_asks_approvals_again() {
         declined.content
     );
 }
+
+/// A step of a read and a write, parked under a job run's gate (beyond Python;
+/// docs/scheduling.md decision 8).
+async fn parked_turn(name: &str, after: Vec<Reply>) -> (MockServer, Workspace, AgentState) {
+    let mut replies = vec![sse_tool_calls(&[
+        ("a", "read_file", r#"{"path": "notes.txt"}"#),
+        (
+            "b",
+            "write_file",
+            r#"{"path": "out.txt", "content": "written"}"#,
+        ),
+    ])];
+    replies.extend(after);
+    let server = MockServer::start(replies).await;
+    let workspace = Workspace::new(name);
+    std::fs::write(workspace.root.join("notes.txt"), "remember the milk\n").unwrap();
+    let harness = harness_for(&server, &workspace, limits());
+    harness.gate.set_parking(true);
+    let mut state = AgentState::new();
+    let output = harness
+        .run_turn(&mut state, "Copy the notes", |_| {})
+        .await
+        .unwrap();
+    assert!(output.contains("[parked: write_file"), "{output}");
+    (server, workspace, state)
+}
+
+#[tokio::test]
+async fn a_step_whose_second_call_parks_runs_neither_and_leaves_both_unanswered() {
+    let (server, workspace, state) = parked_turn("park-step", vec![]).await;
+    assert_eq!(server.requests().len(), 1);
+    assert!(!workspace.root.join("out.txt").exists());
+    let last = state.messages.last().unwrap();
+    assert_eq!(last.role, Role::Assistant);
+    assert_eq!(last.tool_calls.len(), 2);
+    assert!(state.messages.iter().all(|m| m.role != Role::Tool));
+    assert_ne!(state.phase, AgentPhase::Done);
+    let open = state.open_turn.as_ref().unwrap();
+    let parked = open.parked.as_ref().unwrap();
+    assert_eq!(
+        (parked.call_id.as_str(), parked.tool.as_str()),
+        ("b", "write_file")
+    );
+    assert!(parked.question.contains("out.txt"), "{}", parked.question);
+    assert!(parked.question.ends_with("approve write_file?"));
+    assert_eq!(open.steps, 1);
+    // The step is kept, unanswered, with its model call's usage.
+    assert_eq!(state.steps.len(), 1);
+    assert!(state.steps[0].results.is_empty());
+
+    // The open turn, `parked` and all, survives a save as JSON.
+    let json = serde_json::to_string(&state).unwrap();
+    let back: AgentState = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.open_turn, state.open_turn);
+}
+
+#[tokio::test]
+async fn a_parked_turn_continues_only_where_someone_can_be_asked_then_asks_and_runs_the_step() {
+    let (server, workspace, mut state) =
+        parked_turn("park-continue", vec![sse_text("Copied.", "stop")]).await;
+    let usage = state.usage;
+
+    // Nobody to ask: refused, and nothing changes.
+    let mut harness = harness_for(&server, &workspace, limits());
+    let refused = harness.continuable(&state).unwrap_err().to_string();
+    assert!(
+        refused.contains("waiting for approval of write_file"),
+        "{refused}"
+    );
+    assert!(refused.contains("at a terminal"), "{refused}");
+    harness.gate.set_parking(true);
+    assert!(
+        harness.continuable(&state).is_err(),
+        "a parking gate cannot answer"
+    );
+
+    // Somebody there: asked once, about the write, and the step runs.
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    let prompt: ApprovalPrompt = Box::new(move |tool, _| {
+        seen.lock().unwrap().push(tool.to_owned());
+        true
+    });
+    harness.gate = ApprovalGate::new(ApprovalMode::Ask, Some(prompt));
+    let continuation = harness.continuable(&state).unwrap();
+    let output = harness
+        .continue_turn(&mut state, &continuation, |_| {})
+        .await
+        .unwrap();
+    assert!(output.contains("asked about again"), "{output}");
+    assert!(output.ends_with("Copied."), "{output}");
+    assert_eq!(*asked.lock().unwrap(), ["write_file"]);
+    assert_eq!(
+        std::fs::read_to_string(workspace.root.join("out.txt")).unwrap(),
+        "written"
+    );
+    assert_eq!(state.phase, AgentPhase::Done);
+    assert_eq!(state.open_turn, None);
+    // Straight to the step: the next request is the one after it, with both results.
+    assert_eq!(server.requests().len(), 2);
+    let sent = server.requests()[1].body["messages"].clone();
+    let tool_ids: Vec<&str> = sent
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|message| message["tool_call_id"].as_str())
+        .collect();
+    assert_eq!(tool_ids, ["a", "b"]);
+    assert!(sent.to_string().contains("remember the milk"));
+    // The parked step is one step, its model call counted once.
+    assert_eq!(state.steps.len(), 2);
+    assert_eq!(state.steps[0].results.len(), 2);
+    assert_eq!(
+        state.usage.input_tokens,
+        usage.input_tokens + state.steps[1].usage.input_tokens
+    );
+}
+
+#[tokio::test]
+async fn a_new_turn_on_a_parked_session_declines_the_parked_step_first() {
+    let (server, workspace, mut state) =
+        parked_turn("park-new-turn", vec![sse_text("Fine.", "stop")]).await;
+    let harness = harness_for(&server, &workspace, limits());
+    harness
+        .run_turn(&mut state, "Never mind", |_| {})
+        .await
+        .unwrap();
+    assert!(!workspace.root.join("out.txt").exists());
+    let sent = server.requests()[1].body["messages"].clone();
+    let answers: Vec<&str> = sent
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(answers.len(), 2);
+    assert!(
+        answers
+            .iter()
+            .all(|answer| answer.contains("the user started a new turn instead")),
+        "{answers:?}"
+    );
+    assert_eq!(state.steps[0].results.len(), 2);
+}
+
+#[tokio::test]
+async fn declining_a_parked_turn_leaves_it_continuable_as_a_declined_one() {
+    // What an expired job run's session gets.
+    let (server, workspace, mut state) =
+        parked_turn("park-decline", vec![sse_text("Left it.", "stop")]).await;
+    assert!(agent86::agent::decline_parked(
+        &mut state,
+        "parked too long"
+    ));
+    assert!(!agent86::agent::decline_parked(&mut state, "again"), "once");
+    assert_eq!(state.open_turn.as_ref().unwrap().parked, None);
+    assert_eq!(state.steps[0].results.len(), 2);
+    // With nobody to ask, it continues: nothing is waiting on a question now.
+    let harness = harness_for(&server, &workspace, limits());
+    let continuation = harness.continuable(&state).unwrap();
+    let output = harness
+        .continue_turn(&mut state, &continuation, |_| {})
+        .await
+        .unwrap();
+    assert!(output.ends_with("Left it."), "{output}");
+    assert!(!workspace.root.join("out.txt").exists());
+    let sent = server.requests()[1].body["messages"].to_string();
+    assert!(sent.contains("Not executed: parked too long."), "{sent}");
+
+    let mut fresh = AgentState::new();
+    assert!(!agent86::agent::decline_parked(&mut fresh, "no"));
+}

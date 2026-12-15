@@ -71,6 +71,24 @@ pub struct OpenTurn {
     /// still apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// The call the turn parked at, waiting for the user's approval (beyond
+    /// Python; a scheduled job's run, `docs/scheduling.md` decision 8). Its
+    /// step's calls are all unanswered in the history: none of them ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked: Option<ParkedCall>,
+}
+
+/// The question a parked turn waits on (beyond Python).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParkedCall {
+    /// The call that would have been asked about.
+    pub call_id: String,
+    pub tool: String,
+    /// The approval question as text, after the vault's redaction.
+    pub question: String,
+    /// When it parked.
+    #[serde(with = "crate::schedule_time::timestamp_text")]
+    pub at: jiff::Timestamp,
 }
 
 fn initial_phase() -> AgentPhase {

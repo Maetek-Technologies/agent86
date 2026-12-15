@@ -182,8 +182,9 @@ enum ScheduleCommand {
         id: String,
     },
 
-    /// Continue a job's last run that was interrupted, stopped by a limit, or
-    /// failed, from its last saved step, in the same session.
+    /// Continue a job's last run that was interrupted, stopped by a limit,
+    /// failed, parked, or expired, from its last saved step, in the same
+    /// session; at a terminal, a parked run's question is asked first.
     Continue {
         /// The job's id (see list).
         id: String,
@@ -1794,6 +1795,20 @@ fn schedule_command(command: ScheduleCommand, stderr: &Stderr) -> ExitCode {
                     job.id,
                     agent86::escape::show_controls(&task.replace('\n', " "))
                 );
+                // A parked run's question, so the user knows what it waits on.
+                if let Some(question) = job
+                    .last_run
+                    .as_ref()
+                    .filter(|run| run.status == agent86::schedule::RunStatus::Parked)
+                    .and_then(|run| run.output.as_deref())
+                    .and_then(|output| output.lines().rfind(|line| !line.trim().is_empty()))
+                {
+                    let _ = writeln!(
+                        stdout,
+                        "    waiting: {}",
+                        agent86::escape::show_controls(question.trim())
+                    );
+                }
             }
             ExitCode::SUCCESS
         }
@@ -1814,7 +1829,8 @@ fn schedule_command(command: ScheduleCommand, stderr: &Stderr) -> ExitCode {
             print_job_run(&id, result, stderr)
         }
         ScheduleCommand::Continue { id } => {
-            let result = runner.continue_job(&id, jiff::Timestamp::now());
+            let prompt = agent86::approval::terminal_prompt_if_interactive();
+            let result = runner.continue_job(&id, jiff::Timestamp::now(), prompt);
             print_job_run(&id, result, stderr)
         }
         ScheduleCommand::Tick => match runner.tick(jiff::Timestamp::now()) {
@@ -1875,6 +1891,13 @@ fn print_job_run(
         }
         stderr.dim(&format!("job {id}: ok (session {session})"));
         ExitCode::SUCCESS
+    } else if record.status == agent86::schedule::RunStatus::Parked {
+        stderr.warn(&format!(
+            "job {id}: parked (session {session}), waiting for your approval:\n{}\n\
+             `agent86 schedule continue {id}` at a terminal answers it",
+            agent86::escape::show_controls(output)
+        ));
+        ExitCode::from(1)
     } else {
         stderr.error(&format!(
             "job {id}: {} (session {session}): {}",
@@ -1894,6 +1917,11 @@ fn report_tick(report: &agent86::schedule_run::TickReport, stderr: &Stderr) {
     for id in &report.interrupted {
         stderr.warn(&format!(
             "job {id}: its last run was interrupted; `agent86 schedule continue {id}` continues it"
+        ));
+    }
+    for id in &report.expired {
+        stderr.warn(&format!(
+            "job {id}: its parked run waited too long and expired; its step was declined"
         ));
     }
     for id in &report.missed {
