@@ -97,7 +97,7 @@ status line (proposed, not built) would need the same "git branch and whether di
   1.4.0's stable-prefix rule, so the prompt cache holds
 - outside a repository, the line is absent, never an error
 
-**Ask:** the helper and the prompt line. Open question for the maintainer: system message or
+**Ask:** the helper and the prompt line, now backlog item 24. Open question for the maintainer: system message or
 turn note (the turn note is the cache-safe choice, and backlog item 1 proposes it for files loaded mid-turn).
 
 ## 4. A first-class commit tool (optional, deferrable)
