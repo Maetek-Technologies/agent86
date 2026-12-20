@@ -956,20 +956,26 @@ async fn a_write_listed_first_happens_before_the_delegations_after_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancel_stops_every_sibling() {
     let partial = "data: {\"choices\": [{\"index\": 0, \"delta\": {\"content\": \"Hel\"}, \"finish_reason\": null}]}\n\n";
-    let server = MockServer::start(vec![
-        sse_tool_calls(&[
-            ("a", "delegate", r#"{"agent": "lister", "task": "one"}"#),
-            ("b", "delegate", r#"{"agent": "lister", "task": "two"}"#),
-        ]),
-        support::Reply::StallAfter(partial.to_owned()),
-        support::Reply::StallAfter(partial.to_owned()),
-    ])
-    .await;
+    let server = Arc::new(
+        MockServer::start(vec![
+            sse_tool_calls(&[
+                ("a", "delegate", r#"{"agent": "lister", "task": "one"}"#),
+                ("b", "delegate", r#"{"agent": "lister", "task": "two"}"#),
+            ]),
+            support::Reply::StallAfter(partial.to_owned()),
+            support::Reply::StallAfter(partial.to_owned()),
+        ])
+        .await,
+    );
     let workspace = Workspace::new("fanout-cancel");
     let harness = harness(&server, &workspace, vec![specialty(LISTER)]);
     let canceller = harness.cancel.clone();
+    // Once both siblings' calls are in flight, however long a slow machine takes.
+    let arrivals = Arc::clone(&server);
     tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        while arrivals.requests().len() < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         canceller.cancel();
     });
     let mut state = AgentState::new();
