@@ -32,7 +32,7 @@ All three must pass before a pull request is merged. CI runs them on Linux, macO
 - **MSRV:** avoid newer language or std features, and check a new dependency's `rust-version`. Raising the MSRV is a deliberate change that updates `Cargo.toml`, the CI matrix and branch protection together.
 - **Dependencies and actions:** `cargo deny check advisories` must pass; an exception needs a stated reason in `deny.toml`. Pin every GitHub Action to a commit SHA with its version in a comment.
 - **No performance claims without benchmarks.**
-- **Docs:** when a stage lands, update `docs/PROJECT_PLAN.md`, the feature list and roadmap in `docs/FEATURES.md`, and the README's Status section, and keep them honest about what is and is not implemented.
+- **Docs:** when a stage lands, update `docs/PROJECT_PLAN.md` (its "Phase status" table too, which also changes whenever the plan does), the feature list and roadmap in `docs/FEATURES.md`, and the README's Status section, and keep them honest about what is and is not implemented.
 
 ## Pull requests
 

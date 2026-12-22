@@ -1,7 +1,51 @@
 # agent86 Project Plan
 
-**Last updated:** 2026-12-04  
+**Last updated:** 2026-12-22  
 **Current stage:** First milestone complete; the Ollama provider (stage 2) ported; every model provider ported (Anthropic and llama.cpp added); pricing, the system prompt, and keyring keys ported; `agent86 keys` added; read-only workspace tools (stage 3) and the ReAct loop (stage 4) ported; approvals, file-writing tools, guardrails (stage 5), sandboxed command and Python execution (stage 6), `web_fetch`, sessions, and the flight recorder (stage 7) done; the MCP client (stage 8) done; the plain interactive REPL with turn cancellation (stage 9, part 1) done; the interactive interface (stage 9, parts 2 to 6) done as an inline, Claude Code-style interface ([ADR 0001](adr/0001-inline-terminal-interface.md), [design](INTERFACE.md)): the inline base, the `/` and `@` menus and the pickers, Markdown, diffs, and the transcript view, model catalogs, providers, keys, and config write-back, and MCP management; episodic and semantic memory (stage 10, part 1) and the local sentence-transformers embedder (stage 10, part 2) done, so every stage of the roadmap has landed; context-window fitting and compaction done; skills and delegation (`delegate` and sub-agents) done; turn limits adjustable at runtime (`/limits`, `run` flags, and the interface's offer to raise a limit), a deliberate addition beyond Python; secure secret entry (`request_secret`, `/secret`, environment injection, redaction, `${secret:NAME}` placeholders in the file tools, and secrets remembered per project in the OS keyring), another addition beyond Python; JSON-string arguments repaired before validation, also beyond Python; show/hide thinking and tool use in the interface (`full`, `summary`, `hidden`), also beyond Python; the remaining CLI commands (`models`, `config`, `skills`, `--sandbox`) done; triage routing and OpenTelemetry span export done; released as v1.0.0 (binaries for Linux, macOS, and Windows built by `.github/workflows/release.yml` from a `v*` tag, notes in `docs/releases/`); the standard agent86 since 2026-10-30, with the Python implementation archived
+
+## Phase status
+
+Every phase of the project, in order: what is done, what is under way, and what is planned. Update this table in the same change as anything that alters the plan or a phase's status; `tests/project_plan.rs` checks it against the current version and the release roadmap. The details are in the sections it links to.
+
+- ✅ **Complete:** built, tested, and released
+- 🚧 **In progress:** accepted, partly built
+- 📋 **Planned:** decided, with a release assigned, not started
+- 💡 **Proposed:** designed or outlined, not decided, no release assigned
+
+| Phase | What it covers | Status | Release |
+|---|---|---|---|
+| First milestone ([section 4](#4-first-milestone-complete-one-real-openai-compatible-model-turn)) | One real model turn from the CLI | ✅ Complete | 1.0.0 (2026-10-28) |
+| Stage 1 ([section 5](#5-delivery-plan-after-the-first-model-turn)) | OpenAI-compatible provider and one-shot `run` | ✅ Complete | 1.0.0 |
+| Stage 2 | Ollama provider (Anthropic and llama.cpp followed) | ✅ Complete | 1.0.0 |
+| Stage 3 | Read-only workspace tools | ✅ Complete | 1.0.0 |
+| Stage 4 | ReAct loop and circuit breakers | ✅ Complete | 1.0.0 |
+| Stage 5 | Approvals, guardrails, and file-writing tools | ✅ Complete | 1.0.0 |
+| Stage 6 | Subprocess and Docker sandboxing | ✅ Complete | 1.0.0 |
+| Stage 7 | Sessions and the flight recorder (memory landed with stage 10) | ✅ Complete | 1.0.0 |
+| Stage 8 | MCP client | ✅ Complete | 1.0.0 |
+| Stage 9 | Plain REPL and the inline terminal interface (6 parts) | ✅ Complete | 1.0.0 |
+| Stage 10 | Episodic and semantic memory, and local embeddings (2 parts) | ✅ Complete | 1.0.0 |
+| Rest of the port | Compaction, skills, delegation, triage routing, OpenTelemetry, remaining CLI commands, and `/limits` (beyond Python) | ✅ Complete | 1.0.0 |
+| After the port | Secret entry, reasoning display and guard, npm install and `/update`, ARM64 Linux builds, `run` output modes, security-review fixes | ✅ Complete | 1.0.1 to 1.0.13 (2026-10-28 to 2026-11-01) |
+| ACP server ([ACP.md](ACP.md)) | `agent86 acp` for editors, and `agent86 auth` | ✅ Complete | 1.0.14 and 1.0.15 (2026-11-05 and 2026-11-06) |
+| Skill commands and session directories | `/<skill-name>`, `run --skill`, `/rename`, sessions listed by folder | ✅ Complete | 1.0.16 and 1.0.17 (2026-11-12 and 2026-11-13) |
+| Specialist sub-agents ([subagents.md](subagents.md)) | Named sub-agents, in parallel and in git worktrees | ✅ Complete | 1.0.18 (2026-11-14) |
+| Search tools and editor diffs | `search_files`, `find_files`, ACP `diff` content | ✅ Complete | 1.0.19 (2026-11-15) |
+| Supervision for clients | Harness state, approval context, memory, and secrets over ACP; save after every step (checkpointing tier 1) | ✅ Complete | 1.0.20 to 1.0.23 (2026-11-16) |
+| More providers | Google (Gemini), vLLM, and LM Studio | ✅ Complete | 1.0.24 (2026-11-17) |
+| Embedding API ([ADR 0003](adr/0003-embeddable-agent-api.md)) | `agent86-core` and `agent86_core::sdk` on crates.io | ✅ Complete | 1.1.0 (2026-11-19) |
+| agent86UI ([ADR 0005](adr/0005-agent86ui-a2ui.md)) | Interactive UI for embedders, the terminal, and ACP clients | ✅ Complete | 1.2.0, 1.2.1, and 1.2.3 (2026-11-22 to 2026-11-26) |
+| `ask_user` ([ADR 0006](adr/0006-ask-user.md)) | Questions as a form agent86 builds (strict tool mode is planned for 1.6.0) | ✅ Complete | 1.2.2 and 1.2.3 (2026-11-23 and 2026-11-26) |
+| Checkpointing tier 2 ([checkpointing.md](checkpointing.md)) | Continuing an unfinished turn from its last step | ✅ Complete | 1.3.0 (2026-12-01) |
+| Local models, faster | Stable prompt prefix, Ollama `think`, and `context_sizing` for embedders | ✅ Complete | 1.4.0 and 1.4.1 (2026-12-04 and 2026-12-13) |
+| Scheduled jobs ([ADR 0007](adr/0007-scheduled-jobs.md)) | Durable jobs run with no session open, parking at approvals | ✅ Complete | 1.5.0 (2026-12-15) |
+| Harness for local ~27B models ([section 9](#9-next-actions)) | Built: eval set, verification gate, context that keeps the task, stall nudge, sampling per specialty. Not built: reasoning budget, ledger orchestration, self-review | 🚧 In progress | Built parts in 1.2.3 (2026-11-26); the rest not assigned |
+| Vault secrets for MCP servers ([roadmap](#release-roadmap-to-110-and-after)) | `${secret:NAME}` in MCP server `env` and `headers` | 📋 Planned (next) | 1.5.1 |
+| Python bindings ([ADR 0004](adr/0004-python-and-typescript-bindings.md)) | `agent86-core` on PyPI, and strict tool mode for `ask_user` | 📋 Planned | 1.6.0 |
+| TypeScript bindings ([ADR 0004](adr/0004-python-and-typescript-bindings.md)) | `@maetek/agent86-core` on npm | 📋 Planned | 1.6.1 |
+| The heartbeat ([scheduling.md](scheduling.md)) | A task list per workspace that a recurring job works through | 💡 Proposed | Not assigned |
+| Feature backlog ([24 items](#proposed-2026-12-04-the-feature-backlog)) | Instruction files, hooks, plan mode, rewind (checkpointing tier 3), permission rules, OS sandbox, web search, images, plugins, and more | 💡 Proposed | Not assigned |
+| agent86-desktop's asks ([DESKTOP_ASKS.md](DESKTOP_ASKS.md)) | Rewind, post-turn checks, and git context (backlog items 4, 2, and 24), plus two optional tools | 💡 Proposed | Not assigned |
 
 ## 1. Purpose
 
