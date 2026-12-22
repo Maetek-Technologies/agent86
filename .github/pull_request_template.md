@@ -15,5 +15,6 @@
 - [ ] `cargo test --all-targets`
 - [ ] `cargo fmt --all -- --check`
 - [ ] `cargo clippy --all-targets -- -D warnings`
+- [ ] The "Phase status" table in `docs/PROJECT_PLAN.md` is still right, or updated here
 - [ ] Docs updated (`docs/PROJECT_PLAN.md`, `docs/FEATURES.md`, README) if a stage landed
 - [ ] No secrets in code, tests, or logs
