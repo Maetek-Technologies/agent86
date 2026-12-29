@@ -1436,34 +1436,6 @@ fn with_defaults(
     merged
 }
 
-#[cfg(test)]
-mod defaults_tests {
-    use super::*;
-
-    #[test]
-    fn only_declared_arguments_the_model_left_out_are_added() {
-        let defaults = json!({"maxAge": 0, "formats": ["markdown"], "typo": 1});
-        let defaults = defaults.as_object().unwrap();
-        let schema =
-            json!({"type": "object", "properties": {"url": {}, "maxAge": {}, "formats": {}}});
-        let arguments = json!({"url": "https://example.com", "formats": ["html"]});
-        assert_eq!(
-            Value::Object(with_defaults(
-                &schema,
-                arguments.as_object().unwrap(),
-                defaults
-            )),
-            json!({"url": "https://example.com", "formats": ["html"], "maxAge": 0})
-        );
-        // A schema that declares nothing accepts anything.
-        let open = json!({"type": "object"});
-        assert_eq!(
-            Value::Object(with_defaults(&open, &Map::new(), defaults)),
-            json!({"maxAge": 0, "formats": ["markdown"], "typo": 1})
-        );
-    }
-}
-
 /// agent86's synthetic per-server tools for resources, prompts, and completions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Capability {
@@ -1904,4 +1876,32 @@ pub fn render_mcp_section(entries: &[(String, Vec<String>, Option<String>)]) -> 
         }
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod defaults_tests {
+    use super::*;
+
+    #[test]
+    fn only_declared_arguments_the_model_left_out_are_added() {
+        let defaults = json!({"maxAge": 0, "formats": ["markdown"], "typo": 1});
+        let defaults = defaults.as_object().unwrap();
+        let schema =
+            json!({"type": "object", "properties": {"url": {}, "maxAge": {}, "formats": {}}});
+        let arguments = json!({"url": "https://example.com", "formats": ["html"]});
+        assert_eq!(
+            Value::Object(with_defaults(
+                &schema,
+                arguments.as_object().unwrap(),
+                defaults
+            )),
+            json!({"url": "https://example.com", "formats": ["html"], "maxAge": 0})
+        );
+        // A schema that declares nothing accepts anything.
+        let open = json!({"type": "object"});
+        assert_eq!(
+            Value::Object(with_defaults(&open, &Map::new(), defaults)),
+            json!({"maxAge": 0, "formats": ["markdown"], "typo": 1})
+        );
+    }
 }

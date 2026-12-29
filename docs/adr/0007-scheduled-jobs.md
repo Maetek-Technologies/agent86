@@ -92,5 +92,5 @@ What remains:
 - `OpenTurn::parked` is new in `state_json`; Python's models ignore it, as they ignore the rest of `open_turn`.
 - A job run differs from an interactive turn: no session secrets, no `ask_user`, no sub-agent questions, and a gate that parks. A feature that assumes someone is there has to say what it does in a job run.
 - The OS definitions were checked live on macOS only at first; systemd and Task Scheduler are pinned by golden files and need live checks before they can be called proven.
-- Not built in 1.5.0, and left open: `agent86 schedule add` (the user's own command for creating a job), a `/schedule` panel, `max_concurrent` above 1, parking a sub-agent's question, and the heartbeat (a task list the agent keeps, proposed 2026-11-18 and not decided).
+- Not built in 1.5.0, and left open: `agent86 schedule add` (the user's own command for creating a job), a `/schedule` panel, `max_concurrent` above 1, parking a sub-agent's question, and the heartbeat (a task list the agent keeps, proposed 2026-11-18; planned for 1.6.0 since 2026-12-29).
 - Every new tool must be checked against `NOT_IN_A_JOB` (`crates/agent86-core/src/tools/schedule.rs`): a tool that needs a person is never offered in a job's allowlist.

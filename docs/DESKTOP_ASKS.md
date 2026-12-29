@@ -1,7 +1,7 @@
 # Desktop asks: the pieces agent86-desktop needs from agent86
 
-**Status:** proposed 2026-12-19 from agent86-desktop's planning; nothing here is decided or
-built. Each item says what the desktop needs, why it belongs in agent86 rather than in the app,
+**Status:** proposed 2026-12-19 from agent86-desktop's planning; planned for 1.6.0 (decided
+2026-12-29), with the feature backlog. Nothing here is built, and the designs are still to settle. Each item says what the desktop needs, why it belongs in agent86 rather than in the app,
 and where it connects to this repository's existing designs.
 **Source:** agent86-desktop's `docs/CODING_AGENT_GAPS.md` and `docs/PROJECT_PLAN.md` §7b (its
 build assignments), written against agent86-core 1.5.0.
@@ -160,8 +160,8 @@ Recorded so the split stays clear:
    already exists, so this is mostly an acceptance decision.
 3. **Item 2 (post-turn checks)** — either the `[verify]` extension or, if hooks land first,
    nothing new.
-4. **Items 4 and 5** — recorded, not scheduled; both are covered by existing tools today.
+4. **Items 4 and 5** — optional, and last in 1.6.0; both are covered by existing tools today.
 
-Each item that is accepted gets its own decision date and release in this repository's roadmap
-(`PROJECT_PLAN.md` §9), as the backlog's rules say, and the desktop's §7b build assignments
-reference the release that carries it.
+All of them are planned for 1.6.0 in this repository's roadmap (`PROJECT_PLAN.md` §9). Each gets
+its own decision date when its design is settled, as the backlog's rules say, and the desktop's
+§7b build assignments reference the release that carries it.
