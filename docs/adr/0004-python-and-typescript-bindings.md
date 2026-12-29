@@ -107,3 +107,7 @@ A release for local models (a stable prompt prefix for servers' prompt caches, a
 ## Amendment: renumbered 1.6.0 and 1.6.1 (2026-12-14)
 
 After 1.4.1, parking and scheduled jobs (planned as 1.3.1, behind releases that had shipped) were moved up to 1.5.0, a minor release, and MCP vault secrets to 1.5.1. The Python bindings are now 1.6.0 and the TypeScript bindings 1.6.1, with ADR 0006's strict mode still alongside them. Nothing else in this decision changes. Where the text above says 1.5.0 or 1.5.1 for the bindings, read 1.6.0 or 1.6.1.
+
+## Amendment: renumbered 1.7.0 and 1.7.1 (2026-12-29)
+
+The heartbeat, the feature backlog, and agent86-desktop's asks are planned together as 1.6.0 (see the release roadmap in `docs/PROJECT_PLAN.md`). The Python bindings are now 1.7.0 and the TypeScript bindings 1.7.1, with ADR 0006's strict mode still alongside them. Nothing else in this decision changes, except that what 1.6.0 adds to `sdk` joins the bindings' first release. Where the text above says 1.6.0 or 1.6.1 for the bindings, read 1.7.0 or 1.7.1.

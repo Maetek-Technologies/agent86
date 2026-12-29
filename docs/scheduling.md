@@ -515,8 +515,8 @@ still passed through `secrets::redact` before it is written.
 
 ## The heartbeat: the agent checks in with a task list
 
-Proposed 2026-11-18. Not yet decided with the maintainer, and nothing is
-implemented.
+Proposed 2026-11-18, and planned for 1.6.0 (decided with the maintainer
+2026-12-29). Nothing is implemented.
 
 ### Why
 
@@ -936,8 +936,8 @@ has four items that touch this design:
    jobs come only from `schedule_create` so far), the `/schedule` panel,
    `[schedule] max_concurrent` (one run at a time, as designed for the first
    release, with no setting), parking a sub-agent's question (declined, as
-   decision 8's first slice says), and the heartbeat, which is still only
-   proposed.
+   decision 8's first slice says), and the heartbeat, which was then only
+   proposed (planned for 1.6.0 since 2026-12-29).
 
 ## Testing strategy (matching the repo's conventions)
 
