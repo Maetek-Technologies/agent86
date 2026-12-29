@@ -249,6 +249,15 @@ impl SecretVault {
         self.values().iter().map(|(name, _)| name.clone()).collect()
     }
 
+    /// The value held under `name`, for the environment or a header of an MCP server
+    /// configured with its placeholder.
+    pub fn value(&self, name: &str) -> Option<String> {
+        self.values()
+            .iter()
+            .find(|(known, _)| known == name)
+            .map(|(_, value)| value.clone())
+    }
+
     /// Every `(name, value)`, for a tool process's environment.
     pub fn entries(&self) -> Vec<(String, String)> {
         self.values().clone()

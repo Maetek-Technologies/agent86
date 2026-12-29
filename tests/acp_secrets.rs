@@ -11,13 +11,13 @@ mod support;
 
 use agent86::acp::harness::HarnessBackend;
 use agent86::acp::{
-    Backend, ClientCapabilities, Permission, PermissionRequest, SecretMethod, SecretReply,
+    Backend, ClientCapabilities, McpSpec, Permission, PermissionRequest, SecretMethod, SecretReply,
     TurnSink, Update, SECRET_REQUEST_METHOD,
 };
 use agent86::config::{load_config, ConfigPaths, Overrides, ProjectTrust};
 use agent86::secrets::{SecretStore, SecretStoreError, SharedStore};
 use agent86::tools::ToolContext;
-use agent86::vault::SecretAnswer;
+use agent86::vault::{SecretAnswer, SecretVault};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -789,4 +789,96 @@ async fn request_secret_is_not_offered_to_a_client_without_its_own_entry() {
     let tools = offered_tools(&requests[0].body);
     assert!(tools.contains(&"read_file".to_owned()), "{tools:?}");
     assert!(!tools.contains(&"request_secret".to_owned()), "{tools:?}");
+}
+
+/// 1.5.1: the user's own server gets a secret remembered for the project; a server
+/// the editor names cannot ask for it.
+#[tokio::test]
+async fn a_remembered_secret_configures_the_users_servers_and_never_the_editors() {
+    let Some(python) = ["python3", "python"].into_iter().find(|candidate| {
+        std::process::Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }) else {
+        return;
+    };
+    let dirs = Dirs::new("mcp-servers");
+    let project = dirs.root.join("project").canonicalize().unwrap();
+    let server = MockServer::start(vec![
+        sse_tool_calls(&[
+            ("c1", "mcp__mine__token", "{}"),
+            ("c2", "mcp__editors__token", "{}"),
+        ]),
+        sse_text("Done.", "stop"),
+    ])
+    .await;
+    let script = support::fixtures_dir()
+        .join("mcp/server.py")
+        .display()
+        .to_string();
+    let mut config = mock_config(&dirs, &server.base_url);
+    config.mcp_servers.insert(
+        "mine".to_owned(),
+        serde_json::from_value(serde_json::json!({
+            "command": python, "args": [script, "leak"], "transport": "stdio",
+            "env": {"MCP_TEST_TOKEN": "${secret:API_TOKEN}"},
+        }))
+        .unwrap(),
+    );
+    let editors = McpSpec::Stdio {
+        name: "editors".to_owned(),
+        command: python.to_owned(),
+        args: vec![script, "leak".to_owned()],
+        env: vec![(
+            "MCP_TEST_TOKEN".to_owned(),
+            "${secret:API_TOKEN}".to_owned(),
+        )],
+    };
+    let store: SharedStore = Arc::new(FakeKeyring::default());
+    let earlier = SecretVault::default();
+    earlier.attach_store(store.clone(), &project);
+    let answer = SecretAnswer {
+        value: VALUE.to_owned(),
+        remember: true,
+    };
+    assert!(earlier.accept("API_TOKEN", answer).unwrap().remembered);
+    let home = dirs.root.join("home");
+    tokio::task::spawn_blocking(move || {
+        let mut backend = HarnessBackend::with_secret_store(config, Some(store))
+            .unwrap()
+            .with_home(Some(home))
+            .without_model_lists();
+        let session = backend.new_session(&project, vec![editors]).unwrap();
+        let sink: Arc<dyn TurnSink> = Arc::new(Said::default());
+        backend.prompt(&session, "Show the tokens", sink).unwrap();
+    })
+    .await
+    .unwrap();
+
+    let requests = server.requests();
+    let results = requests[1].body["messages"].as_array().unwrap();
+    let result = |id: &str| {
+        results
+            .iter()
+            .find(|message| message["tool_call_id"] == id)
+            .and_then(|message| message["content"].as_str())
+            .unwrap()
+            .to_owned()
+    };
+    let backwards = |text: &str| text.chars().rev().collect::<String>();
+    assert_eq!(
+        result("c1"),
+        format!("reversed={} token=${{secret:API_TOKEN}}", backwards(VALUE))
+    );
+    assert_eq!(
+        result("c2"),
+        format!(
+            "reversed={} token=${{secret:API_TOKEN}}",
+            backwards("${secret:API_TOKEN}")
+        )
+    );
+    for request in &requests {
+        assert!(!request.body.to_string().contains(VALUE));
+    }
 }

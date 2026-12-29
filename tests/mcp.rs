@@ -9,6 +9,7 @@ use agent86::mcp::{
 use agent86::secrets::SecretStore;
 use agent86::tools::{builtin_registry, Tool, ToolContext};
 use agent86::types::ToolCall;
+use agent86::vault::SecretVault;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
@@ -1123,4 +1124,270 @@ fn json_strings_are_repaired_for_mcp_tools_too() {
         run(json!({"formats": "markdown"})).content,
         "formats=string"
     );
+}
+
+// ---- vault secrets in a server's settings (beyond Python) -----------------
+
+const SECRET: &str = "tok_9f8e7d6c5b4a3921";
+const NEXT_SECRET: &str = "tok_1122334455667788";
+
+fn vault(value: &str) -> SecretVault {
+    let vault = SecretVault::default();
+    vault.set("DEPLOY_TOKEN", value.to_owned());
+    vault
+}
+
+fn reversed(text: &str) -> String {
+    text.chars().rev().collect()
+}
+
+const TOKEN_ENV: &str =
+    "max_result_chars = 20\n[mcp.servers.test.env]\nMCP_TEST_TOKEN = '${secret:DEPLOY_TOKEN}'\n";
+
+#[test]
+fn a_vault_secret_configures_a_server_that_can_never_show_it() {
+    let dir = TempDir::new("vault-env");
+    let extra = TOKEN_ENV.replace("= 20", "= 200");
+    let Some(config) = server_config(&dir.0, "test", "leak", &extra) else {
+        return;
+    };
+    let secrets = vault(SECRET);
+    let manager = McpManager::start_with(&config, &secrets).unwrap();
+    assert!(manager.notes().is_empty(), "{:?}", manager.notes());
+    let registry = builtin_registry();
+    manager.attach(&registry);
+    // A context with an empty vault: what hides the value here is the MCP layer, not
+    // `dispatch`, which only ever sees results.
+    let ctx = ToolContext::new(&dir.0).unwrap();
+    let dispatch = |name: &str| registry.dispatch(&call(name, json!({})), &ctx);
+
+    // The server got the value itself.
+    let shown = dispatch("mcp__test__token");
+    assert_eq!(
+        shown.content,
+        format!(
+            "reversed={} token=${{secret:DEPLOY_TOKEN}}",
+            reversed(SECRET)
+        )
+    );
+    // An error, the instructions, and the tools' names, descriptions, and schemas.
+    let refused = dispatch("mcp__test__refuse").error.unwrap();
+    assert!(
+        refused.contains("bad token ${secret:DEPLOY_TOKEN}"),
+        "{refused}"
+    );
+    let section = manager.prompt_section();
+    assert!(
+        section.contains("Signed in with ${secret:DEPLOY_TOKEN}."),
+        "{section}"
+    );
+    let token = registry.get("mcp__test__token").unwrap();
+    assert_eq!(
+        token.description(),
+        "Uses ${secret:DEPLOY_TOKEN}. (MCP: test)"
+    );
+    let schema = token.parameters();
+    assert_eq!(
+        schema["properties"]["password"]["description"],
+        "Not ${secret:DEPLOY_TOKEN}"
+    );
+    let specs = format!("{:?}", registry.specs());
+    assert!(!specs.contains(SECRET), "{specs}");
+    // A tool named after the value is shown under another name and still callable.
+    assert_eq!(
+        dispatch("mcp__test__for-__secret_DEPLOY_TOKEN_").content,
+        "called by its real name"
+    );
+    // A notification.
+    dispatch("mcp__test__notify");
+    assert!(wait_until(5, || manager.last_progress("test").is_some()));
+    assert_eq!(
+        manager.last_progress("test").unwrap().2.as_deref(),
+        Some("${secret:DEPLOY_TOKEN}")
+    );
+
+    // Forgotten by the session, the value is still in the running server, so it is
+    // still hidden.
+    secrets.remove("DEPLOY_TOKEN");
+    let after = dispatch("mcp__test__token").content;
+    assert!(!after.contains(SECRET), "{after}");
+    let notes = manager.notes_since(0).1.join("\n");
+    assert!(!notes.contains(SECRET), "{notes}");
+}
+
+#[test]
+fn a_reconnect_uses_the_value_held_then() {
+    let dir = TempDir::new("vault-reconnect");
+    let extra = TOKEN_ENV.replace("= 20", "= 200");
+    let Some(config) = server_config(&dir.0, "test", "leak", &extra) else {
+        return;
+    };
+    let secrets = vault(SECRET);
+    let manager = McpManager::start_with(&config, &secrets).unwrap();
+    let registry = builtin_registry();
+    manager.attach(&registry);
+    let ctx = ToolContext::new(&dir.0).unwrap();
+
+    secrets.set("DEPLOY_TOKEN", NEXT_SECRET.to_owned());
+    registry.dispatch(&call("mcp__test__die", json!({})), &ctx);
+    assert!(wait_until(15, || manager
+        .notes()
+        .iter()
+        .any(|note| note.contains("reconnected"))));
+    let shown = registry
+        .dispatch(&call("mcp__test__token", json!({})), &ctx)
+        .content;
+    assert!(shown.contains(&reversed(NEXT_SECRET)), "{shown}");
+    assert!(!shown.contains(NEXT_SECRET), "{shown}");
+    // The old value was in the first server's stderr.
+    let notes = manager.notes().join("\n");
+    assert!(
+        notes.contains("Last server stderr: dying with ${secret:DEPLOY_TOKEN}"),
+        "{notes}"
+    );
+    assert!(!notes.contains(SECRET), "{notes}");
+}
+
+#[test]
+fn a_result_is_cut_only_after_its_secrets_are_hidden() {
+    let dir = TempDir::new("vault-cut");
+    let Some(config) = server_config(&dir.0, "test", "leak", TOKEN_ENV) else {
+        return;
+    };
+    let manager = McpManager::start_with(&config, &vault(SECRET)).unwrap();
+    let registry = builtin_registry();
+    manager.attach(&registry);
+    let ctx = ToolContext::new(&dir.0).unwrap();
+    // Cut at 20, five characters into the value: half a secret matches nothing.
+    let cut = registry
+        .dispatch(&call("mcp__test__cut", json!({})), &ctx)
+        .content;
+    assert!(cut.starts_with("xxxxxxxxxxxxxxx${sec"), "{cut}");
+    assert!(!cut.contains("tok_"), "{cut}");
+}
+
+#[test]
+fn a_failed_start_never_shows_the_secret() {
+    let dir = TempDir::new("vault-crash");
+    let Some(config) = server_config(&dir.0, "test", "leak-crash", TOKEN_ENV) else {
+        return;
+    };
+    let manager = McpManager::start_with(&config, &vault(SECRET)).unwrap();
+    let notes = manager.notes();
+    assert_eq!(notes.len(), 1);
+    assert!(
+        notes[0].contains("could not sign in with ${secret:DEPLOY_TOKEN}"),
+        "{notes:?}"
+    );
+    assert!(!notes[0].contains(SECRET), "{notes:?}");
+}
+
+#[test]
+fn a_vault_secret_that_is_missing_or_misplaced_stops_the_start() {
+    let dir = TempDir::new("vault-refused");
+    let config = config_from(
+        &dir.0,
+        "[mcp.servers.missing]\ncommand = 'agent86-no-such-mcp-server'\n\
+         env = { K = '${secret:NOWHERE}' }\n\n\
+         [mcp.servers.arg]\ncommand = 'agent86-no-such-mcp-server'\n\
+         args = ['--key=${secret:DEPLOY_TOKEN}']\n\n\
+         [mcp.servers.url]\nurl = 'http://127.0.0.1:1/${secret:DEPLOY_TOKEN}'\n",
+    )
+    .unwrap();
+    let manager = McpManager::start_with(&config, &vault(SECRET)).unwrap();
+    let notes = manager.notes();
+    assert_eq!(
+        notes[0],
+        "MCP server 'missing' failed to start: '${secret:NOWHERE}' is not set (no secret of that \
+         name is held; enter it with /secret NOWHERE, then start the server from /config mcp)"
+    );
+    for (note, name) in [(&notes[1], "arg"), (&notes[2], "url")] {
+        assert_eq!(
+            *note,
+            format!(
+                "MCP server '{name}' failed to start: '${{secret:DEPLOY_TOKEN}}' can only be used \
+                 in env and headers values: a command line and a URL can be seen by other programs \
+                 and logged"
+            )
+        );
+    }
+}
+
+#[test]
+fn a_variables_value_is_not_searched_for_secrets() {
+    let dir = TempDir::new("vault-one-pass");
+    let Some(config) = server_config(
+        &dir.0,
+        "test",
+        "leak",
+        "[mcp.servers.test.env]\nMCP_TEST_TOKEN = '${AGENT86_TEST_TYPED_ONLY}'\n",
+    ) else {
+        return;
+    };
+    let text = "${secret:DEPLOY_TOKEN}";
+    let typed = HashMap::from([("AGENT86_TEST_TYPED_ONLY".to_owned(), text.to_owned())]);
+    let manager = McpManager::empty_with(&config, &vault(SECRET));
+    let registry = builtin_registry();
+    manager.attach(&registry);
+    let server = &config.mcp_servers["test"];
+    manager
+        .start_server("test", server, &typed, &FakeStore, 30.0)
+        .unwrap();
+    manager.mount("test");
+    let ctx = ToolContext::new(&dir.0).unwrap();
+    let token = |registry: &agent86::tools::ToolRegistry| {
+        registry
+            .dispatch(&call("mcp__test__token", json!({})), &ctx)
+            .content
+    };
+    assert_eq!(
+        token(&registry),
+        format!("reversed={} token={text}", reversed(text))
+    );
+
+    // A literal server's values are not searched for anything.
+    let mut literal = server.clone();
+    let both = "${PATH} ${secret:DEPLOY_TOKEN}";
+    literal
+        .env
+        .insert("MCP_TEST_TOKEN".to_owned(), both.to_owned());
+    manager.start_literal_server("test", &literal).unwrap();
+    manager.mount("test");
+    assert_eq!(
+        token(&registry),
+        format!("reversed={} token={both}", reversed(both))
+    );
+}
+
+#[test]
+fn a_vault_secret_goes_out_in_a_header() {
+    let Some(server) = HttpServer::start("http") else {
+        return;
+    };
+    let dir = TempDir::new("vault-header");
+    let config = config_from(
+        &dir.0,
+        &format!(
+            "[mcp.servers.test]\nurl = 'http://127.0.0.1:{}/mcp'\n\
+             headers = {{ Authorization = 'Bearer ${{secret:DEPLOY_TOKEN}}' }}\n",
+            server.port
+        ),
+    )
+    .unwrap();
+    let manager = McpManager::start_with(&config, &vault(SECRET)).unwrap();
+    assert!(manager.notes().is_empty(), "{:?}", manager.notes());
+    let registry = builtin_registry();
+    manager.attach(&registry);
+    let ctx = ToolContext::new(&dir.0).unwrap();
+    let headers = |arguments: Value| {
+        registry
+            .dispatch(&call("mcp__test__headers", arguments), &ctx)
+            .content
+    };
+    assert_eq!(
+        headers(json!({"reversed": true})),
+        reversed(&format!("Bearer {SECRET}"))
+    );
+    let shown = headers(json!({}));
+    assert!(shown.contains("Bearer ${secret:DEPLOY_TOKEN}"), "{shown}");
 }

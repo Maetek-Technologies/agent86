@@ -423,7 +423,10 @@ mod tests {
         let json = serde_json::json!({
             "command": python,
             "args": [script.display().to_string(), "normal"],
-            "env": {"FIXTURE_TOKEN": "${AGENT86_TEST_FLOW_VAR}"},
+            "env": {
+                "FIXTURE_TOKEN": "${AGENT86_TEST_FLOW_VAR}",
+                "FIXTURE_KEY": "${secret:FLOW_SECRET}",
+            },
         });
         let (_, server) =
             crate::ui::mcp_config::parse_server_json(&json.to_string(), "fx").unwrap();
@@ -432,6 +435,9 @@ mod tests {
             config: server,
             original_name: None,
         };
+        // The session holds the secret, so only the variable is asked for.
+        let secrets = repl.harness.context.secrets.clone();
+        secrets.set("FLOW_SECRET", "held-value".into());
         flow.on_form(&mut app, &mut repl, draft.clone());
         assert!(
             matches!(app.panel(), Some(Panel::Key(_))),
@@ -483,6 +489,11 @@ mod tests {
             !saved.contains("typed-value"),
             "the typed value never reaches the file"
         );
+        assert!(
+            saved.contains("FIXTURE_KEY = \"${secret:FLOW_SECRET}\""),
+            "{saved}"
+        );
+        assert!(!saved.contains("held-value"), "{saved}");
 
         flow.on_action(&mut app, &mut repl, McpAction::Remove("fx".into()));
         assert!(matches!(app.panel(), Some(Panel::Save(_))));

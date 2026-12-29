@@ -69,10 +69,9 @@ use crate::agents_def::Specialties;
 use crate::approval::ApprovalGate;
 use crate::config::{builtin_config, LimitsConfig, McpServerConfig, ObservabilityConfig};
 use crate::guardrails::Guardrails;
-use crate::mcp::{var_ref_names, McpManager};
+use crate::mcp::McpManager;
 use crate::observability::Recorder;
 use crate::router::{RoutedModel, Router};
-use crate::secrets::NoSecretStore;
 use crate::session::{AgentState, SessionStore};
 use crate::specialty_turn::TurnKind;
 use crate::tools::sandbox::Executor;
@@ -1078,13 +1077,7 @@ fn start_mcp(
         let mut config = server.config.clone();
         config.resolve_transport().map_err(failed)?;
         manager
-            .start_server(
-                name,
-                &config,
-                &server.literal_refs(),
-                &NoSecretStore,
-                config.connect_timeout_s,
-            )
+            .start_literal_server(name, &config)
             .map_err(failed)?;
         let (_, collisions) = manager.mount(name);
         if !collisions.is_empty() {
@@ -1098,9 +1091,10 @@ fn start_mcp(
 }
 
 /// An MCP server for [`AgentBuilder::mcp_server`]. Every value (arguments,
-/// environment, URL, headers) is used exactly as given: a `${VAR}` in one is
-/// never expanded from the process's environment or the keyring, as it would be
-/// in a config file, so pass resolved values.
+/// environment, URL, headers) is used exactly as given: a `${VAR}` or
+/// `${secret:NAME}` in one is never expanded from the process's environment, the
+/// keyring, or the agent's secrets, as it would be in a config file, so pass
+/// resolved values.
 #[derive(Debug, Clone)]
 pub struct McpServer {
     config: McpServerConfig,
@@ -1162,21 +1156,6 @@ impl McpServer {
     pub fn max_result_chars(mut self, chars: usize) -> Self {
         self.config.max_result_chars = chars;
         self
-    }
-
-    /// Every `${VAR}` in the values mapped to itself, so the manager's expansion
-    /// leaves it as written (overrides win over the environment and the keyring).
-    fn literal_refs(&self) -> HashMap<String, String> {
-        let config = &self.config;
-        config
-            .args
-            .iter()
-            .chain(config.env.values())
-            .chain(config.url.iter())
-            .chain(config.headers.values())
-            .flat_map(|text| var_ref_names(text))
-            .map(|name| (name.clone(), format!("${{{name}}}")))
-            .collect()
     }
 }
 

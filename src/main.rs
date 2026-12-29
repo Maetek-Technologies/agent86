@@ -1037,7 +1037,21 @@ fn mcp_command(config: &Config, command: McpCommand, stderr: &Stderr) -> ExitCod
             print_table(&["Name", "Transport", "Enabled", "Endpoint"], &rows);
         }
         McpCommand::Tools => {
-            let Some(manager) = McpManager::start(config) else {
+            // The secrets remembered for this project, at a terminal only, as in a
+            // session (`setup::assemble`): piped runs never read the keyring for them.
+            let secrets = agent86::vault::SecretVault::default();
+            if std::io::stdin().is_terminal() {
+                if let Ok(workspace) =
+                    std::env::current_dir().and_then(|dir| agent86::tools::ToolContext::new(&dir))
+                {
+                    secrets.attach_store(
+                        std::sync::Arc::new(agent86::secrets::OsKeyring),
+                        workspace.policy.workspace(),
+                    );
+                    secrets.load_remembered();
+                }
+            }
+            let Some(manager) = McpManager::start_with(config, &secrets) else {
                 stdout_dim(
                     "No MCP servers configured (or MCP disabled). `agent86 mcp list` shows what \
                      is configured and whether each is enabled.",
