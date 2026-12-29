@@ -33,10 +33,11 @@ const FORBIDDEN_LEAF_KEYS: &[&str] = &[
     "authorization",
 ];
 
-/// A `${VAR}` reference; the name must be an identifier, so a literal that merely
+/// A `${VAR}` reference or, for an MCP server's `env` and `headers`, a
+/// `${secret:NAME}` one (beyond Python): both name a value, never hold it. The name must be an identifier, so a literal that merely
 /// contains `${` cannot pass for one.
 static VAR_REF: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}").expect("valid"));
+    LazyLock::new(|| Regex::new(r"\$\{(?:secret:)?[A-Za-z_][A-Za-z0-9_]*\}").expect("valid"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -431,6 +432,27 @@ mod tests {
             )],
         )
         .is_ok());
+        let kept = plan_edit(
+            Scope::Project,
+            &paths,
+            &[change(
+                "mcp.servers.gh.headers.Authorization",
+                "Bearer ${secret:GH_TOKEN}",
+            )],
+        )
+        .unwrap();
+        assert!(kept.after_text.contains("Bearer ${secret:GH_TOKEN}"));
+        for decoy in [
+            "sk-liveXXXXXXXXXXXXXXXXXXXX${secret:K}",
+            "${secret:}",
+            "${secret:not a name}",
+            "secret:GH_TOKEN",
+        ] {
+            assert!(
+                plan_edit(Scope::Project, &paths, &[change("env.TOKEN", decoy)]).is_err(),
+                "{decoy}"
+            );
+        }
         assert!(
             plan_edit(
                 Scope::Project,

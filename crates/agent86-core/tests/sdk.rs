@@ -533,24 +533,36 @@ async fn mcp_tools_join_the_agent_and_go_through_the_gate() {
 
 #[tokio::test]
 async fn mcp_values_are_literal() {
-    let Some(server) = fixture("normal") else {
+    let Some(server) = fixture("leak") else {
         return;
     };
     let workspace = Workspace::new("mcp-literal");
     let provider = Scripted::new(vec![
-        calls(&[("c1", "mcp__test__secret", json!({}))]),
+        calls(&[("c1", "mcp__test__token", json!({}))]),
         text("ok"),
     ]);
     let mut agent = Agent::builder()
         .provider(provider.clone())
         .workspace(&workspace.0)
         .approval(ApprovalMode::Auto)
-        .mcp_server("test", server.env("MCP_TEST_TOKEN", "${HOME}"))
+        .secret("DEPLOY_TOKEN", "tok_9f8e7d6c5b4a3921")
+        .mcp_server(
+            "test",
+            server.env("MCP_TEST_TOKEN", "${HOME} ${secret:DEPLOY_TOKEN}"),
+        )
         .build()
         .unwrap();
     agent.run("show").await.unwrap();
     let seen = observation(&provider, "c1");
-    assert!(seen.contains("token=${HOME}"), "{seen}");
+    assert!(
+        seen.contains("token=${HOME} ${secret:DEPLOY_TOKEN}"),
+        "{seen}"
+    );
+    // Reversed, so the vault's redaction cannot be what put the placeholder there.
+    assert!(
+        seen.contains("reversed=}NEKOT_YOLPED:terces{$ }EMOH{$"),
+        "{seen}"
+    );
 }
 
 #[test]

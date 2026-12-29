@@ -225,7 +225,7 @@ pub fn assemble_in(
         config.agents.enabled,
         interactive,
     );
-    let mcp = McpManager::start(config).map(Arc::new);
+    let mcp = McpManager::start_with(config, &context.secrets).map(Arc::new);
     if let Some(manager) = &mcp {
         manager.attach(&registry);
     }

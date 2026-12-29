@@ -38,10 +38,10 @@ use crate::agent::{Harness, HarnessError, TurnEvent};
 use crate::approval::{ApprovalPreview, Asker, Question};
 use crate::config::{Config, DisplayLevel, McpServerConfig};
 use crate::escape::show_controls;
-use crate::mcp::{var_ref_names, McpManager};
+use crate::mcp::McpManager;
 use crate::memory::{Entry, EntryKind};
 use crate::pyjson::python_json_dumps;
-use crate::secrets::{NoSecretStore, OsKeyring, SharedStore};
+use crate::secrets::{OsKeyring, SharedStore};
 use crate::session::{AgentState, SessionStore};
 use crate::session_dirs::{same_path_key, SessionDirs};
 use crate::setup::{assemble_in, SetupError};
@@ -2263,22 +2263,18 @@ fn start_client_servers(config: &Config, harness: &mut Harness, servers: &[McpSp
     let manager = match &harness.mcp {
         Some(manager) => Arc::clone(manager),
         None => {
-            let manager = Arc::new(McpManager::empty(config));
+            let manager = Arc::new(McpManager::empty_with(config, &harness.context.secrets));
             manager.attach(&harness.registry);
             harness.mcp = Some(Arc::clone(&manager));
             manager
         }
     };
     for spec in servers {
-        let (server, literal) = server_config(spec);
+        let server = server_config(spec);
         let name = spec.name();
-        match manager.start_server(
-            name,
-            &server,
-            &literal,
-            &NoSecretStore,
-            server.connect_timeout_s,
-        ) {
+        // Literal: a value that arrives over the protocol must not be able to ask for
+        // the agent's own keys or the user's secrets, so nothing in it is expanded.
+        match manager.start_literal_server(name, &server) {
             Ok(_) => {
                 let (_, collisions) = manager.mount(name);
                 if !collisions.is_empty() {
@@ -2296,45 +2292,26 @@ fn start_client_servers(config: &Config, harness: &mut Harness, servers: &[McpSp
     }
 }
 
-/// The config for a server the client named, and the overrides that keep every
-/// `${VAR}` in its values literal. The config layer expands `${VAR}` from the
-/// environment and the keyring, which is right for a file the user wrote and wrong
-/// for a value that arrives over the protocol: it must not be able to ask for the
-/// agent's own keys. An override wins over both, so each reference maps to itself.
-fn server_config(spec: &McpSpec) -> (McpServerConfig, HashMap<String, String>) {
-    let mut texts: Vec<&str> = Vec::new();
+/// The config for a server the client named.
+fn server_config(spec: &McpSpec) -> McpServerConfig {
     let value = match spec {
         McpSpec::Stdio {
             command, args, env, ..
-        } => {
-            texts.extend(args.iter().map(String::as_str));
-            texts.extend(env.iter().map(|(_, value)| value.as_str()));
-            serde_json::json!({
-                "command": command,
-                "args": args,
-                "env": pairs_object(env),
-                "transport": "stdio",
-            })
-        }
+        } => serde_json::json!({
+            "command": command,
+            "args": args,
+            "env": pairs_object(env),
+            "transport": "stdio",
+        }),
         McpSpec::Remote {
             url, sse, headers, ..
-        } => {
-            texts.push(url);
-            texts.extend(headers.iter().map(|(_, value)| value.as_str()));
-            serde_json::json!({
-                "url": url,
-                "headers": pairs_object(headers),
-                "transport": if *sse { "sse" } else { "http" },
-            })
-        }
+        } => serde_json::json!({
+            "url": url,
+            "headers": pairs_object(headers),
+            "transport": if *sse { "sse" } else { "http" },
+        }),
     };
-    let literal = texts
-        .iter()
-        .flat_map(|text| var_ref_names(text))
-        .map(|name| (name.clone(), format!("${{{name}}}")))
-        .collect();
-    let config = serde_json::from_value(value).expect("a server config always deserializes");
-    (config, literal)
+    serde_json::from_value(value).expect("a server config always deserializes")
 }
 
 /// `[(name, value)]` as a JSON object, in order.

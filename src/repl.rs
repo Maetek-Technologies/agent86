@@ -1417,7 +1417,10 @@ impl Repl {
         if let Some(mcp) = &self.harness.mcp {
             return std::sync::Arc::clone(mcp);
         }
-        let mcp = std::sync::Arc::new(crate::mcp::McpManager::empty(&self.config));
+        let mcp = std::sync::Arc::new(crate::mcp::McpManager::empty_with(
+            &self.config,
+            &self.harness.context.secrets,
+        ));
         mcp.attach(&self.harness.registry);
         self.mcp_cursor = 0;
         self.harness.mcp = Some(std::sync::Arc::clone(&mcp));

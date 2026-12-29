@@ -26,6 +26,7 @@ use crate::secrets::{resolve_api_key, OsKeyring, SecretStore};
 use crate::tools::sandbox::scrubbed_env;
 use crate::tools::{failure, success, Arguments, Tool, ToolContext, ToolError, ToolRegistry};
 use crate::types::{ToolCall, ToolResult, ToolSpec};
+use crate::vault::{placeholder, SecretVault};
 use indexmap::IndexMap;
 use regex::Regex;
 use serde_json::{json, Map, Value};
@@ -60,6 +61,9 @@ static NAME_CHARS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[^A-Za-z0-9_-]").expect("valid"));
 static VAR_REF: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").expect("valid"));
+/// `${VAR}` or, beyond Python, `${secret:NAME}` (group 1 is the prefix).
+static ANY_REF: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\$\{(secret:)?([A-Za-z_][A-Za-z0-9_]*)\}").expect("valid"));
 
 /// A tool name the providers accept: unsafe characters become `_`, cut at 64.
 pub fn sanitize(name: &str) -> String {
@@ -91,55 +95,146 @@ fn expand_var_refs_with(
     overrides: &HashMap<String, String>,
     store: &dyn SecretStore,
 ) -> Result<String, String> {
-    let mut missing = None;
-    let expanded = VAR_REF.replace_all(text, |captures: &regex::Captures<'_>| {
-        let name = &captures[1];
-        let value = overrides
-            .get(name)
-            .cloned()
-            .or_else(|| resolve_api_key(name, Some(name), store));
-        match value {
-            Some(value) => value,
-            None => {
-                missing.get_or_insert_with(|| name.to_owned());
-                String::new()
-            }
-        }
+    substitute(&VAR_REF, text, |captures| {
+        resolve_var(&captures[1], overrides, store)
+    })
+}
+
+/// The value of `${name}`: `overrides`, the environment, then the keyring.
+fn resolve_var(
+    name: &str,
+    overrides: &HashMap<String, String>,
+    store: &dyn SecretStore,
+) -> Result<String, String> {
+    overrides
+        .get(name)
+        .cloned()
+        .or_else(|| resolve_api_key(name, Some(name), store))
+        .ok_or_else(|| {
+            format!("'${{{name}}}' is not set (checked the environment, then the OS keyring)")
+        })
+}
+
+/// `text` with every match of `pattern` replaced by `value`, in one pass (a value
+/// is never searched for references itself), or the first error.
+fn substitute(
+    pattern: &Regex,
+    text: &str,
+    mut value: impl FnMut(&regex::Captures<'_>) -> Result<String, String>,
+) -> Result<String, String> {
+    let mut failed = None;
+    let expanded = pattern.replace_all(text, |captures: &regex::Captures<'_>| {
+        value(captures).unwrap_or_else(|error| {
+            failed.get_or_insert(error);
+            String::new()
+        })
     });
-    match missing {
-        Some(name) => Err(format!(
-            "'${{{name}}}' is not set (checked the environment, then the OS keyring)"
-        )),
+    match failed {
+        Some(error) => Err(error),
         None => Ok(expanded.into_owned()),
     }
 }
 
-/// A copy of `config` with `${VAR}` resolved in `args`, `env` values, `url`, and
-/// `headers` values. `command` is never expanded: an environment variable must
-/// not decide which executable is spawned. Resolved once per start; reconnects
-/// reuse the result.
-fn resolve_server_secrets(
-    config: &McpServerConfig,
-    overrides: &HashMap<String, String>,
-    store: &dyn SecretStore,
-) -> Result<McpServerConfig, String> {
-    let expand = |text: &str| expand_var_refs_with(text, overrides, store);
-    let mut resolved = config.clone();
-    resolved.args = config
+/// A server's config as written, and the values of the `${VAR}`s in it.
+///
+/// `${VAR}` is looked up once per start, as in Python, and reconnects reuse the
+/// values. Beyond Python, `${secret:NAME}` in `env` and `headers` values comes from
+/// the session's vault at every connect, so a reconnect uses the value held then.
+#[derive(Clone)]
+struct ServerSource {
+    config: McpServerConfig,
+    /// `None` for a server whose values are used exactly as given.
+    vars: Option<HashMap<String, String>>,
+}
+
+impl ServerSource {
+    /// Nothing in `config` is a reference: it came from an editor or an embedder,
+    /// which must not be able to ask for agent86's own keys or the user's secrets.
+    fn literal(config: &McpServerConfig) -> Self {
+        Self {
+            config: config.clone(),
+            vars: None,
+        }
+    }
+
+    /// `config` from the user's own files, its `${VAR}`s looked up now.
+    fn configured(
+        config: &McpServerConfig,
+        overrides: &HashMap<String, String>,
+        store: &dyn SecretStore,
+    ) -> Result<Self, String> {
+        let mut vars = HashMap::new();
+        for text in reference_texts(config) {
+            for name in var_ref_names(text) {
+                let value = resolve_var(&name, overrides, store)?;
+                vars.insert(name, value);
+            }
+        }
+        Ok(Self {
+            config: config.clone(),
+            vars: Some(vars),
+        })
+    }
+
+    /// The config to connect with, and a vault of its own holding the secrets that
+    /// went into it. `command` is never expanded: an environment variable must not
+    /// decide which executable is spawned.
+    fn resolve(&self, secrets: &SecretVault) -> Result<(McpServerConfig, SecretVault), String> {
+        let used = SecretVault::default();
+        let mut resolved = self.config.clone();
+        let Some(vars) = &self.vars else {
+            return Ok((resolved, used));
+        };
+        let expand = |text: &str, secret_allowed: bool| {
+            substitute(&ANY_REF, text, |captures| {
+                let name = &captures[2];
+                if captures.get(1).is_none() {
+                    // Every one was looked up when the server was started.
+                    return Ok(vars.get(name).cloned().unwrap_or_default());
+                }
+                if !secret_allowed {
+                    return Err(format!(
+                        "'{}' can only be used in env and headers values: a command line and a \
+                         URL can be seen by other programs and logged",
+                        placeholder(name)
+                    ));
+                }
+                let value = secrets.value(name).ok_or_else(|| {
+                    format!(
+                        "'{}' is not set (no secret of that name is held; enter it with /secret \
+                         {name}, then start the server from /config mcp)",
+                        placeholder(name)
+                    )
+                })?;
+                used.set(name, value.clone());
+                Ok(value)
+            })
+        };
+        for arg in &mut resolved.args {
+            *arg = expand(arg, false)?;
+        }
+        for value in resolved.env.values_mut() {
+            *value = expand(value, true)?;
+        }
+        if let Some(url) = &mut resolved.url {
+            *url = expand(url, false)?;
+        }
+        for value in resolved.headers.values_mut() {
+            *value = expand(value, true)?;
+        }
+        Ok((resolved, used))
+    }
+}
+
+/// The values of a server's config that may hold references: `args`, `env`, `url`,
+/// and `headers`.
+fn reference_texts(config: &McpServerConfig) -> impl Iterator<Item = &String> {
+    config
         .args
         .iter()
-        .map(|arg| expand(arg))
-        .collect::<Result<_, _>>()?;
-    for value in resolved.env.values_mut() {
-        *value = expand(value)?;
-    }
-    if let Some(url) = &config.url {
-        resolved.url = Some(expand(url)?);
-    }
-    for value in resolved.headers.values_mut() {
-        *value = expand(value)?;
-    }
-    Ok(resolved)
+        .chain(config.env.values())
+        .chain(config.url.iter())
+        .chain(config.headers.values())
 }
 
 /// Every `${VAR}` name in `text`, in order (repeats kept).
@@ -158,13 +253,9 @@ pub fn unresolved_var_refs(
     overrides: &HashMap<String, String>,
     store: &dyn SecretStore,
 ) -> Vec<String> {
-    let texts = config
-        .args
-        .iter()
-        .chain(config.env.values())
-        .chain(config.url.iter())
-        .chain(config.headers.values());
-    let mut names: Vec<String> = texts.flat_map(|text| var_ref_names(text)).collect();
+    let mut names: Vec<String> = reference_texts(config)
+        .flat_map(|text| var_ref_names(text))
+        .collect();
     names.sort();
     names.dedup();
     names
@@ -196,6 +287,10 @@ struct Session {
     capabilities: Value,
     instructions: Option<String>,
     definitions: Vec<Value>,
+    /// The vault secrets this connection was given (beyond Python). The server can
+    /// send them back for as long as it runs, whatever the session's vault holds by
+    /// then, so everything it sends is redacted with these first.
+    used: SecretVault,
     /// Serialises `list_changed` re-listings for this session.
     refetch: Mutex<()>,
 }
@@ -242,11 +337,35 @@ fn describe_start_failure(
     message
 }
 
-/// Open the transport, `initialize`, and list the tools, all within `connect_timeout_s`.
+/// Put the secrets `source` names into its config and [`open`] it. A failure's text
+/// (which can quote the server's stderr) never shows one.
 fn connect(
     inner: &Weak<Inner>,
     name: &str,
+    source: &ServerSource,
+    (passthrough, secrets): (&[String], &SecretVault),
+    generation: u64,
+    control: &Sender<Control>,
+) -> Result<Arc<Session>, String> {
+    let (config, used) = source.resolve(secrets)?;
+    open(
+        inner,
+        name,
+        &config,
+        &used,
+        passthrough,
+        generation,
+        control,
+    )
+    .map_err(|reason| used.redact(&reason))
+}
+
+/// Open the transport, `initialize`, and list the tools, all within `connect_timeout_s`.
+fn open(
+    inner: &Weak<Inner>,
+    name: &str,
     config: &McpServerConfig,
+    used: &SecretVault,
     passthrough: &[String],
     generation: u64,
     control: &Sender<Control>,
@@ -321,14 +440,17 @@ fn connect(
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|text| !text.is_empty())
-                    .map(str::to_owned),
+                    .map(|text| used.redact(text)),
                 definitions,
+                used: used.clone(),
                 refetch: Mutex::new(()),
             });
-            let (inner, name) = (inner.clone(), name.to_owned());
+            let (inner, name, used) = (inner.clone(), name.to_owned(), used.clone());
             router.set_notification_handler(Box::new(move |method, params| {
                 if let Some(inner) = inner.upgrade() {
-                    inner.on_notification(&name, generation, method, params);
+                    let mut params = params.clone();
+                    used.redact_value(&mut params);
+                    inner.on_notification(&name, generation, method, &params);
                 }
             }));
             Ok(session)
@@ -364,8 +486,8 @@ enum State {
 
 /// One started server.
 struct Slot {
-    /// The resolved config, reused for reconnects.
-    config: McpServerConfig,
+    /// The config and its `${VAR}` values, reused for reconnects.
+    source: ServerSource,
     state: State,
     cause: Option<String>,
     session: Option<Arc<Session>>,
@@ -402,6 +524,8 @@ struct Notes {
 
 struct Inner {
     passthrough: Vec<String>,
+    /// The session's vault, for `${secret:NAME}` in a configured server.
+    secrets: SecretVault,
     /// The enabled servers named in config, started or not, plus any mounted since.
     configured: Mutex<Vec<String>>,
     slots: Mutex<IndexMap<String, Slot>>,
@@ -421,8 +545,15 @@ pub struct McpManager {
 }
 
 impl McpManager {
-    /// Start every enabled server, or return `None` when MCP is off or none is configured.
+    /// [`McpManager::start_with`] and no secrets.
     pub fn start(config: &Config) -> Option<Self> {
+        Self::start_with(config, &SecretVault::default())
+    }
+
+    /// Start every enabled server, or return `None` when MCP is off or none is
+    /// configured. `secrets` supplies `${secret:NAME}` in a server's `env` and
+    /// `headers` (beyond Python).
+    pub fn start_with(config: &Config, secrets: &SecretVault) -> Option<Self> {
         if !config.mcp.enabled {
             return None;
         }
@@ -434,11 +565,13 @@ impl McpManager {
         if enabled.is_empty() {
             return None;
         }
-        let manager = Self::empty(config);
+        let manager = Self::empty_with(config, secrets);
         *lock(&manager.inner.configured) =
             enabled.iter().map(|(name, _)| (*name).clone()).collect();
         for (name, server) in enabled {
-            if let Err(reason) = manager.launch(name, server, &HashMap::new(), &OsKeyring, None) {
+            let started = ServerSource::configured(server, &HashMap::new(), &OsKeyring)
+                .and_then(|source| manager.launch(name, source, None));
+            if let Err(reason) = started {
                 manager.inner.add_note(
                     format!("MCP server '{name}' failed to start: {reason}"),
                     true,
@@ -451,9 +584,15 @@ impl McpManager {
     /// A manager with no servers, for adding the first one mid-session (Python's
     /// `ensure_mcp`). Nothing runs until a server is started.
     pub fn empty(config: &Config) -> Self {
+        Self::empty_with(config, &SecretVault::default())
+    }
+
+    /// [`McpManager::empty`] with the vault that supplies `${secret:NAME}`.
+    pub fn empty_with(config: &Config, secrets: &SecretVault) -> Self {
         Self {
             inner: Arc::new(Inner {
                 passthrough: config.sandbox.env_passthrough.clone(),
+                secrets: secrets.clone(),
                 configured: Mutex::new(Vec::new()),
                 slots: Mutex::new(IndexMap::new()),
                 notes: Mutex::new(Notes::default()),
@@ -475,10 +614,34 @@ impl McpManager {
         store: &dyn SecretStore,
         timeout_s: f64,
     ) -> Result<Vec<(String, String)>, String> {
+        self.replace_server(name, timeout_s, || {
+            ServerSource::configured(config, overrides, store)
+        })
+    }
+
+    /// [`McpManager::start_server`] for a server an editor or an embedder gave:
+    /// every value is used exactly as written, so a `${VAR}` or `${secret:NAME}` in
+    /// one reads nothing from the environment, the keyring, or the vault.
+    pub fn start_literal_server(
+        &self,
+        name: &str,
+        config: &McpServerConfig,
+    ) -> Result<Vec<(String, String)>, String> {
+        self.replace_server(name, config.connect_timeout_s, || {
+            Ok(ServerSource::literal(config))
+        })
+    }
+
+    fn replace_server(
+        &self,
+        name: &str,
+        timeout_s: f64,
+        source: impl FnOnce() -> Result<ServerSource, String>,
+    ) -> Result<Vec<(String, String)>, String> {
         if lock(&self.inner.slots).contains_key(name) {
             self.remove_server(name);
         }
-        self.launch(name, config, overrides, store, Some(timeout_s))?;
+        self.launch(name, source()?, Some(timeout_s))?;
         Ok(lock(&self.inner.slots)
             .get(name)
             .map(|slot| {
@@ -543,23 +706,21 @@ impl McpManager {
     fn launch(
         &self,
         name: &str,
-        config: &McpServerConfig,
-        overrides: &HashMap<String, String>,
-        store: &dyn SecretStore,
+        source: ServerSource,
         timeout_s: Option<f64>,
     ) -> Result<(), String> {
-        let resolved = resolve_server_secrets(config, overrides, store)?;
-        let mut first = resolved.clone();
+        let mut first = source.clone();
         if let Some(timeout_s) = timeout_s {
-            first.connect_timeout_s = timeout_s;
+            first.config.connect_timeout_s = timeout_s;
         }
         let (control, events) = mpsc::channel();
         let weak = Arc::downgrade(&self.inner);
-        let session = connect(&weak, name, &first, &self.inner.passthrough, 1, &control)?;
+        let with = (self.inner.passthrough.as_slice(), &self.inner.secrets);
+        let session = connect(&weak, name, &first, with, 1, &control)?;
         lock(&self.inner.slots).insert(
             name.to_owned(),
             Slot {
-                config: resolved,
+                source,
                 state: State::Connected,
                 cause: None,
                 session: None,
@@ -753,7 +914,9 @@ impl Inner {
             slot.remote = session
                 .definitions
                 .iter()
-                .map(|definition| Arc::new(McpTool::new(weak.clone(), name, definition)))
+                .map(|definition| {
+                    Arc::new(McpTool::new(weak.clone(), name, definition, &session.used))
+                })
                 .collect();
             // Appended after the server's own tools, so a real tool named, say,
             // `read_resource` keeps its name and the synthetic one collides.
@@ -844,8 +1007,8 @@ impl Inner {
         })
     }
 
-    fn config(&self, name: &str) -> Option<McpServerConfig> {
-        lock(&self.slots).get(name).map(|slot| slot.config.clone())
+    fn source(&self, name: &str) -> Option<ServerSource> {
+        lock(&self.slots).get(name).map(|slot| slot.source.clone())
     }
 
     /// The single source of every "no live session" message.
@@ -886,7 +1049,7 @@ impl Inner {
             let slots = lock(&self.slots);
             match slots.get(server) {
                 Some(slot) => match &slot.session {
-                    Some(session) => (Arc::clone(session), slot.config.call_timeout_s),
+                    Some(session) => (Arc::clone(session), slot.source.config.call_timeout_s),
                     None => {
                         drop(slots);
                         return Err(self.unavailable(server, None));
@@ -899,8 +1062,12 @@ impl Inner {
             .client
             .request(method, params, progress, Duration::from_secs_f64(budget))
         {
-            Ok(result) => Ok(result),
-            Err(ClientError::Rpc(message)) => Err(message),
+            // Before anything renders or cuts it: half a secret is not redacted.
+            Ok(mut result) => {
+                session.used.redact_value(&mut result);
+                Ok(result)
+            }
+            Err(ClientError::Rpc(message)) => Err(session.used.redact(&message)),
             Err(ClientError::Timeout) => {
                 let connected = lock(&self.slots)
                     .get(server)
@@ -916,21 +1083,21 @@ impl Inner {
                     Err(self.unavailable(server, None))
                 }
             }
-            Err(error) => Err(self.unavailable(server, Some(&error))),
+            Err(error) => Err(session.used.redact(&self.unavailable(server, Some(&error)))),
         }
     }
 
     fn max_result_chars(&self, server: &str) -> usize {
         lock(&self.slots)
             .get(server)
-            .map_or(8000, |slot| slot.config.max_result_chars)
+            .map_or(8000, |slot| slot.source.config.max_result_chars)
     }
 
     /// `[mcp.servers.<server>.defaults]` for one of the server's tools.
     fn tool_defaults(&self, server: &str, tool: &str) -> Option<Map<String, Value>> {
         lock(&self.slots)
             .get(server)
-            .and_then(|slot| slot.config.defaults.get(tool).cloned())
+            .and_then(|slot| slot.source.config.defaults.get(tool).cloned())
     }
 
     fn call_tool(
@@ -1016,7 +1183,7 @@ impl Inner {
         };
         let Some((session, budget)) = ({
             let slots = lock(&self.slots);
-            current(&slots).map(|session| (session, slots[name].config.call_timeout_s))
+            current(&slots).map(|session| (session, slots[name].source.config.call_timeout_s))
         }) else {
             return;
         };
@@ -1036,7 +1203,7 @@ impl Inner {
                     self.add_note(
                         format!(
                             "MCP server '{name}': re-listing tools after {reason} failed: {}",
-                            error.describe()
+                            session.used.redact(&error.describe())
                         ),
                         true,
                     );
@@ -1053,7 +1220,7 @@ impl Inner {
             let slot = slots.get_mut(name).expect("checked above");
             let mut remote = Vec::new();
             for definition in &fresh {
-                let candidate = McpTool::new(weak.clone(), name, definition);
+                let candidate = McpTool::new(weak.clone(), name, definition, &session.used);
                 match slot.remote.iter().find(|old| {
                     old.remote == candidate.remote && old.definition == candidate.definition
                 }) {
@@ -1170,11 +1337,11 @@ fn supervise(
         let Some(manager) = inner.upgrade() else {
             return session.client.shutdown();
         };
-        let tail = session.client.stderr_tail(3, 512);
+        let tail = session.used.redact(&session.client.stderr_tail(3, 512));
         session.client.shutdown();
         let mut cause = "the transport closed".to_owned();
         manager.on_drop(name, &cause, &tail);
-        let Some(config) = manager.config(name) else {
+        let Some(source) = manager.source(name) else {
             return;
         };
         drop(manager);
@@ -1220,8 +1387,8 @@ fn supervise(
             match connect(
                 inner,
                 name,
-                &config,
-                &manager.passthrough,
+                &source,
+                (&manager.passthrough, &manager.secrets),
                 generation,
                 control,
             ) {
@@ -1261,7 +1428,8 @@ pub struct McpTool {
 }
 
 impl McpTool {
-    fn new(manager: Weak<Inner>, server: &str, definition: &Value) -> Self {
+    /// `secrets` (the ones the server was given) never show in what the model reads.
+    fn new(manager: Weak<Inner>, server: &str, definition: &Value, secrets: &SecretVault) -> Self {
         let remote = definition
             .get("name")
             .and_then(Value::as_str)
@@ -1270,12 +1438,15 @@ impl McpTool {
         let raw = definition
             .get("description")
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        let schema = match definition.get("inputSchema") {
+            .map(|raw| secrets.redact(raw))
+            .unwrap_or_default();
+        let mut schema = match definition.get("inputSchema") {
             Some(Value::Object(schema)) if !schema.is_empty() => Value::Object(schema.clone()),
             _ => json!({"type": "object", "properties": {}}),
         };
+        if !secrets.is_empty() {
+            redact_schema(&mut schema, secrets);
+        }
         // A read is never put to the user; the server's readOnlyHint may only relax the gate.
         let read_only = definition
             .get("annotations")
@@ -1288,11 +1459,12 @@ impl McpTool {
             .is_some_and(|properties| !properties.is_empty());
         Self {
             manager,
-            name: sanitize(&format!("mcp__{server}__{remote}")),
-            description: format!(
-                "{} (MCP: {server})",
-                if raw.is_empty() { &remote } else { &raw }
-            ),
+            name: sanitize(&format!("mcp__{server}__{}", secrets.redact(&remote))),
+            description: if raw.is_empty() {
+                format!("{} (MCP: {server})", secrets.redact(&remote))
+            } else {
+                format!("{raw} (MCP: {server})")
+            },
             server: server.to_owned(),
             remote,
             definition: (raw, schema.clone(), read_only),
@@ -1415,6 +1587,27 @@ impl Tool for McpTool {
                 Some(format!("MCP call failed: {message}")),
             ),
         }
+    }
+}
+
+/// Redact the text in a tool's argument schema. Property names, `required`, and
+/// `type` stay: they are what a call has to match, and a weak secret (`password`)
+/// can be the same word.
+fn redact_schema(schema: &mut Value, secrets: &SecretVault) {
+    match schema {
+        Value::String(text) => *text = secrets.redact(text),
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| redact_schema(item, secrets)),
+        Value::Object(map) => map
+            .iter_mut()
+            .filter(|(key, value)| match key.as_str() {
+                "required" => !value.is_array(),
+                "type" => value.is_object(),
+                _ => true,
+            })
+            .for_each(|(_, value)| redact_schema(value, secrets)),
+        _ => {}
     }
 }
 

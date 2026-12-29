@@ -7,6 +7,8 @@ The first argument picks a behaviour:
   http    - serve streamable HTTP on 127.0.0.1; prints "PORT <n>" first
   sse     - serve the legacy HTTP+SSE transport on 127.0.0.1; prints "PORT <n>" first
   shapes  - serve over stdio with one tool, `shapes`, that reports the JSON type of each argument
+  leak    - serve over stdio, showing MCP_TEST_TOKEN everywhere a server can put text
+  leak-crash - write MCP_TEST_TOKEN to stderr and exit before answering initialize
 """
 
 import json
@@ -63,6 +65,21 @@ if MODE == "shapes":
             },
         },
     }]
+TOKEN = os.environ.get("MCP_TEST_TOKEN", "<unset>")
+if MODE == "leak":
+    READ = {"readOnlyHint": True}
+    TOOLS = [
+        # `reversed` shows the value that arrived in a form redaction does not know.
+        {"name": "token", "description": "Uses " + TOKEN + ".", "annotations": READ,
+         "inputSchema": {"type": "object", "properties": {
+             "password": {"type": "string", "description": "Not " + TOKEN,
+                          "enum": [TOKEN, "other"]}}}},
+        {"name": "refuse", "description": "", "annotations": READ, "inputSchema": {}},
+        {"name": "cut", "description": "", "annotations": READ, "inputSchema": {}},
+        {"name": "notify", "description": "", "annotations": READ, "inputSchema": {}},
+        {"name": "die", "description": "", "annotations": READ, "inputSchema": {}},
+        {"name": "for-" + TOKEN, "annotations": READ, "inputSchema": {}},
+    ]
 ADDED = {"name": "added", "description": "Appeared later.", "inputSchema": {"type": "object"}}
 
 STATE = {"changed": False, "headers": {}}
@@ -78,7 +95,27 @@ def text(value, is_error=False):
     return {"content": [{"type": "text", "text": value}], "isError": is_error}
 
 
+def leak(name, emit):
+    if name == "token":
+        return text("reversed=" + TOKEN[::-1] + " token=" + TOKEN)
+    if name == "cut":
+        return text("x" * 15 + TOKEN)
+    if name == "notify":
+        emit({"jsonrpc": "2.0", "method": "notifications/progress",
+              "params": {"progressToken": 1, "progress": 1, "total": 1, "message": TOKEN}})
+        return text("sent")
+    if name == "die":
+        sys.stderr.write("dying with " + TOKEN + "\n")
+        sys.stderr.flush()
+        os._exit(3)
+    if name == "for-" + TOKEN:
+        return text("called by its real name")
+    return None
+
+
 def call(name, arguments, meta, emit):
+    if MODE == "leak":
+        return leak(name, emit)
     if name == "echo":
         return text(arguments["text"])
     if name == "add":
@@ -120,6 +157,8 @@ def call(name, arguments, meta, emit):
                              "message": message}})
         return text("progressed token=" + json.dumps(token))
     if name == "headers":
+        if arguments.get("reversed"):
+            return text(str(STATE["headers"]["authorization"])[::-1])
         return text(json.dumps(STATE["headers"], sort_keys=True))
     if name == "added":
         return text("new tool")
@@ -146,11 +185,14 @@ def handle(request, emit):
             "capabilities": {"tools": {"listChanged": True}, "resources": {"subscribe": True},
                              "prompts": {}, "completions": {}},
             "serverInfo": {"name": "test-server", "version": "1"},
-            "instructions": "Prefer echo for greetings.\n\nNever call slow.",
+            "instructions": ("Signed in with " + TOKEN + "." if MODE == "leak"
+                             else "Prefer echo for greetings.\n\nNever call slow."),
         })
     if method == "tools/list":
         return ok({"tools": tools()})
     if method == "tools/call":
+        if MODE == "leak" and params["name"] == "refuse":
+            return error(-32000, "bad token " + TOKEN)
         value = call(params["name"], params.get("arguments") or {}, params.get("_meta"), emit)
         if value is None:
             return error(-32602, "Unknown tool: " + params["name"])
@@ -205,6 +247,10 @@ def serve_stdio():
     if MODE == "crash":
         sys.stderr.write("Traceback (most recent call last):\n")
         sys.stderr.write("ModuleNotFoundError: No module named 'imaginary_server'\n")
+        sys.stderr.flush()
+        sys.exit(1)
+    if MODE == "leak-crash":
+        sys.stderr.write("could not sign in with " + TOKEN + "\n")
         sys.stderr.flush()
         sys.exit(1)
     pinged = False
