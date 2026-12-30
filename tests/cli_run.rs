@@ -553,7 +553,7 @@ fn ollama_comma_loop() -> Reply {
 }
 
 #[tokio::test]
-async fn an_ollama_reasoning_loop_twice_in_a_turn_hints_at_ollama_stop() {
+async fn an_ollama_reasoning_loop_twice_in_a_turn_hints_at_flash_attention() {
     let server = MockServer::start(vec![
         ollama_show(131_072),
         ollama_comma_loop(),
@@ -572,7 +572,11 @@ async fn an_ollama_reasoning_loop_twice_in_a_turn_hints_at_ollama_stop() {
     let text = document["output"].as_str().unwrap();
     let hint = agent86::agent::ollama_loop_hint("bonsai2.5:27b");
     assert_eq!(text.matches(hint.as_str()).count(), 1, "{text}");
-    assert!(hint.contains("`ollama stop bonsai2.5:27b`"));
+    assert!(
+        hint.starts_with("[if bonsai2.5:27b keeps doing this"),
+        "{hint}"
+    );
+    assert!(hint.contains("OLLAMA_FLASH_ATTENTION=0"), "{hint}");
     // Given at the second loop, after the retry has looped too.
     let loops: Vec<_> = text.match_indices("repeating itself").collect();
     assert_eq!(loops.len(), 2, "{text}");
@@ -594,7 +598,7 @@ async fn a_reasoning_loop_on_another_provider_gives_no_ollama_hint() {
     let document: Value = serde_json::from_str(&stdout(&output)).unwrap();
     let text = document["output"].as_str().unwrap();
     assert_eq!(text.matches("repeating itself").count(), 2, "{text}");
-    assert!(!text.contains("ollama stop"), "{text}");
+    assert!(!text.contains("OLLAMA_FLASH_ATTENTION"), "{text}");
 }
 
 #[tokio::test]
