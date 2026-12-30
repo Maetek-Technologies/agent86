@@ -92,7 +92,7 @@ It has been used by hand in Zed and in Intelligent Terminal on Windows, and ever
 
 ## Status
 
-Version 1.5.1 (2026-12-29) does everything the Python version did, and more; [docs/FEATURES.md](docs/FEATURES.md) lists what is built. Next:
+Version 1.5.2 (2026-12-29) does everything the Python version did, and more; [docs/FEATURES.md](docs/FEATURES.md) lists what is built. Next:
 
 - [x] 1.1.0: the embedding framework, `agent86-core`, a library for building your own agents on agent86's harness, with everything 1.0.24 has, on crates.io (see [ADR 0003](docs/adr/0003-embeddable-agent-api.md))
 - [x] 1.2.0 to 1.2.3: agent86UI, interactive UI the agent draws (forms, choices, confirmations) in Google's A2UI 1.0 format: for embedders and the desktop app in 1.2.0, the terminal interface in 1.2.1, ACP clients in 1.2.3 (1.2.0 released 2026-11-22: the `agent86-ui` crate and agent86UI in the embedding API; 1.2.1 released 2026-11-22: forms the agent draws in the terminal interface; 1.2.3 released 2026-11-26: ACP clients that render A2UI, and surfaces drawn elsewhere as text for the rest; see [docs/agent86ui.md](docs/agent86ui.md) and [ADR 0005](docs/adr/0005-agent86ui-a2ui.md))
@@ -103,6 +103,7 @@ Version 1.5.1 (2026-12-29) does everything the Python version did, and more; [do
 - [x] 1.4.1: `AgentBuilder::context_sizing` in the embedding API, so a program that embeds agent86 can send older tool results whole, and serde_json updated past three advisories (released 2026-12-13; see [docs/releases/v1.4.1.md](docs/releases/v1.4.1.md))
 - [x] 1.5.0: scheduled jobs, which the agent schedules for itself and a per-user OS timer runs with no session open, pausing at an approval instead of failing (released 2026-12-15; see [docs/releases/v1.5.0.md](docs/releases/v1.5.0.md) and [ADR 0007](docs/adr/0007-scheduled-jobs.md))
 - [x] 1.5.1: vault secrets (`${secret:NAME}`) in an MCP server's `env` and `headers`, so its key is never in a config file (released 2026-12-29; see [docs/releases/v1.5.1.md](docs/releases/v1.5.1.md) and [Secrets for MCP servers](docs/FEATURES.md#secrets-for-mcp-servers))
+- [x] 1.5.2: a security update for the Linux builds, zbus and zvariant past two advisories, and a better hint when an Ollama model repeats itself (released 2026-12-29; see [docs/releases/v1.5.2.md](docs/releases/v1.5.2.md))
 - [ ] 1.6.0: the heartbeat (a task list per workspace that a recurring job works through), the feature backlog (project instruction files, hooks, plan mode, rewind, permission rules, an OS sandbox, web search, images, plugins, and more), what agent86-desktop needs from agent86, and better control of local models that repeat themselves (planned, see [the backlog](docs/PROJECT_PLAN.md#proposed-2026-12-04-the-feature-backlog), [docs/scheduling.md](docs/scheduling.md), and [docs/DESKTOP_ASKS.md](docs/DESKTOP_ASKS.md))
 - [ ] 1.7.0 and 1.7.1: Python and TypeScript bindings for the library, as `agent86-core` on PyPI and `@maetek/agent86-core` on npm (planned, see [ADR 0004](docs/adr/0004-python-and-typescript-bindings.md))
 
